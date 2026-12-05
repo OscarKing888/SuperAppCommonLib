@@ -126,6 +126,7 @@ DENOISE_DEFAULT_OPTIONS = {
     "denoise_output_directory": "",
     "denoise_format": "tiff",
     "denoise_strength": 100,
+    "denoise_chroma_strength": 100,
     "denoise_device": "auto",
     "denoise_workers": 2,
 }
@@ -319,12 +320,15 @@ def normalize_user_options(data: dict | None) -> dict[str, int | str]:
     directory = source.get("denoise_output_directory", "")
     if isinstance(directory, str) and "\x00" not in directory:
         normalized["denoise_output_directory"] = directory.strip()
-    for key, maximum in (("denoise_strength", 100), ("denoise_workers", 4)):
+    for key, minimum, maximum in (("denoise_strength", 0, 100), ("denoise_chroma_strength", 0, 100),
+                                  ("denoise_workers", 1, 4)):
+        # 旧配置只有一个强度。先归一化亮度，再用它补齐彩噪，包括显式的零。
+        fallback = normalized["denoise_strength"] if key == "denoise_chroma_strength" else normalized[key]
         try:
-            value = int(source.get(key, normalized[key]))
+            value = int(source.get(key, fallback))
         except (TypeError, ValueError, OverflowError):
-            value = normalized[key]
-        normalized[key] = max(0 if key == "denoise_strength" else 1, min(maximum, value))
+            value = fallback
+        normalized[key] = max(minimum, min(maximum, value))
 
     from app_common.image_output_paths import OUTPUT_MODES, validate_component
     for key, allowed in (("photo_edit_output_mode", dict(OUTPUT_MODES)),

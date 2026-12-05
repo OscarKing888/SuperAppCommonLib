@@ -34,3 +34,12 @@ def test_chinese_options_round_trip_and_ask_mode_persist(tmp_path):
     assert load_user_options(str(path)) == saved
     assert "降噪照片" in path.read_text(encoding="utf-8")
     assert saved["denoise_strength"] == 0
+    assert saved["denoise_chroma_strength"] == 0
+
+
+def test_separate_denoise_strengths_migrate_and_round_trip(tmp_path):
+    assert normalize_user_options({"denoise_strength": 38})["denoise_chroma_strength"] == 38
+    path = str(tmp_path / "独立降噪.cfg")
+    save_user_options({"denoise_strength": 0, "denoise_chroma_strength": 94}, path)
+    loaded = load_user_options(path)
+    assert (loaded["denoise_strength"], loaded["denoise_chroma_strength"]) == (0, 94)
