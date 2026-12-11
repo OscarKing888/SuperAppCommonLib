@@ -13,7 +13,7 @@ ASSET_DIRECTORY = ".superbird-assets"
 MAX_ASSET_BYTES = 64 * 1024 * 1024
 
 
-def _read(path):
+def read_lut_bytes(path):
     path = Path(path)
     with path.open("rb") as stream:
         data = stream.read(MAX_ASSET_BYTES+1)
@@ -28,7 +28,7 @@ def _publish(source: Path, reference: dict, data: bytes):
         raise ValueError("LUT 资源校验失败")
     target.parent.mkdir(parents=True,exist_ok=True)
     if target.exists():
-        if _read(target) != data:
+        if read_lut_bytes(target) != data:
             raise ValueError(f"已有 LUT 资源内容不匹配：{target}")
         return
     fd,name = tempfile.mkstemp(prefix=".lut-",suffix=".tmp",dir=target.parent)
@@ -41,7 +41,7 @@ def _publish(source: Path, reference: dict, data: bytes):
         try:
             os.link(temporary,target)
         except FileExistsError:
-            if _read(target) != data:
+            if read_lut_bytes(target) != data:
                 raise ValueError(f"已有 LUT 资源内容不匹配：{target}")
         except OSError:
             # Filesystems without hard links: create exclusively, retaining no
@@ -81,7 +81,7 @@ def asset_path(source: str | Path, reference: dict) -> Path:
 def import_lut(source: str | Path, filename: str | Path) -> dict:
     if not Path(source).is_file():
         raise FileNotFoundError(source)
-    parsed = json.loads(backend().load_lut_json(str(filename),_read(filename)))
+    parsed = json.loads(backend().load_lut_json(str(filename),read_lut_bytes(filename)))
     data = parsed["cube"].encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
     reference = {"sha256":digest,"path":f"{ASSET_DIRECTORY}/{digest}.cube"}
@@ -91,7 +91,7 @@ def import_lut(source: str | Path, filename: str | Path) -> dict:
 
 def load_asset(source: str | Path, reference: dict):
     path = asset_path(source,reference)
-    data = _read(path)
+    data = read_lut_bytes(path)
     if hashlib.sha256(data).hexdigest() != reference["sha256"]:
         raise ValueError(f"LUT 资源已变化，未应用不匹配的效果：{path}")
     return path.name,data

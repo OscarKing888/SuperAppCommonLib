@@ -1,0 +1,72 @@
+"""个人 LUT 库保存原文件，按内容去重，并与相机显影共用色表渲染。"""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import sqlite3
+from contextlib import closing
+
+import numpy as np
+import pytest
+
+from app_common.photo_edit import local_luts
+from app_common.photo_edit.brand_luts import apply_brand_lut
+
+
+# 红蓝互换，红色输入索引变化最快。
+SWAP = b"LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    pytest.importorskip("app_common.photo_edit._native")
+    monkeypatch.setenv("SUPERVIEWER_LUT_LIBRARY_DIR", str(tmp_path / "个人 LUT"))
+    return tmp_path
+
+
+def test_library_survives_source_removal_and_distinguishes_names(library):
+    source = library / "人像.CUBE"
+    data = b"\xef\xbb\xbf" + SWAP.replace(b"\n", b"\r\n")
+    source.write_bytes(data)
+    assert local_luts.local_lut_labels() == {} and not local_luts.library_path().exists()
+    key = local_luts.import_local_lut(source)
+    assert key == "local-" + hashlib.sha256(data).hexdigest()
+    renamed = source.rename(library / "改名.cube")
+    assert local_luts.import_local_lut(renamed) == key
+    renamed.unlink()
+    assert local_luts.local_lut_labels() == {key: "本地 · 人像"}
+    assert local_luts.read_local_lut(key) == data
+    pixels = np.array([[[32768, 12345, 60000]]], dtype=np.uint16)
+    np.testing.assert_array_equal(apply_brand_lut(pixels, key), pixels[..., ::-1])
+    source.write_bytes(SWAP.replace(b"0 0 1\n", b"0.5 0 1\n"))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        others = list(pool.map(local_luts.import_local_lut, [source] * 3))
+    other = others[0]
+    assert others == [other] * 3 and other != key
+    labels = local_luts.local_lut_labels()
+    assert set(labels) == {key, other} and labels[key] != labels[other]
+    assert all("人像" in value for value in labels.values())
+
+
+@pytest.mark.parametrize("name,data,error", [
+    ("错.txt", SWAP, ".cube"),
+    ("不完整.cube", SWAP[:-6], "entries"),
+    ("范围.cube", b"DOMAIN_MAX 2 2 2\n" + SWAP, "domain"),
+    ("空.cube", b"", "LUT_3D_SIZE"),
+])
+def test_invalid_cube_never_publishes_a_preset(library, name, data, error):
+    source = library / name
+    source.write_bytes(data)
+    with pytest.raises(ValueError, match=error):
+        local_luts.import_local_lut(source)
+    assert local_luts.local_lut_labels() == {} and not local_luts.library_path().exists()
+
+
+def test_damaged_copy_is_detected_and_reimport_repairs_it(library):
+    source = library / "曲线.cube"
+    source.write_bytes(SWAP)
+    key = local_luts.import_local_lut(source)
+    with closing(sqlite3.connect(local_luts.library_path())) as db, db:
+        db.execute("UPDATE luts SET data = ? WHERE id = ?", (b"damaged", key))
+    with pytest.raises(ValueError, match="校验"):
+        local_luts.read_local_lut(key)
+    assert local_luts.import_local_lut(source) == key
+    assert local_luts.read_local_lut(key) == SWAP
