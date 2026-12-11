@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 import json
 
+from .brand_luts import BRAND_LUTS, load_brand_lut
 from .catalog import ADJUSTMENT_VARIANTS, camera_defaults, normalize_camera
 from .model import Recipe, canonical_json
 
@@ -41,6 +42,8 @@ def native_steps(recipe: Recipe, *, asset_loader=None):
                     raise ValueError("需要 LUT 资源加载器")
                 name,data = asset_loader(asset)
                 lut = json.loads(backend().load_lut_json(name,data))
+            elif builtin in BRAND_LUTS:
+                lut = load_brand_lut(builtin)
             elif builtin:
                 lut = json.loads(backend().load_lut_json("",b"",builtin))
             params.update(name=lut["name"] if lut else "",lut=lut["lut"] if lut else None,size=lut["size"] if lut else 0)

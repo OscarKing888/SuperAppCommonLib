@@ -11,6 +11,7 @@ def check():
     import numpy as np
     import tifffile
     from PIL import Image
+    from .brand_luts import BRAND_LUTS, load_brand_lut
     from .native import backend, render_pixels
     from .model import Recipe, AdjustmentStep
     from .storage import RecipeStore
@@ -21,6 +22,9 @@ def check():
     recipe = Recipe()
     recipe.camera["exposure"] = .4
     recipe.steps.append(AdjustmentStep("brightnessContrast",{"brightness":.1,"contrast":.15}))
+    for key in BRAND_LUTS:
+        assert load_brand_lut(key)["size"] == 33
+    recipe.steps.append(AdjustmentStep("colorLookup", {"builtin": "bird_n"}))
     recipe = recipe.validated()
     result = render_pixels(pixels,recipe)
     assert np.isfinite(result).all() and not np.array_equal(result,pixels)
@@ -43,7 +47,8 @@ def check():
             assert store.load(path).current.recipe.is_identity()
             outputs.append(fmt)
         assert source.read_bytes()==original
-    return {"ok":True,"backend":json.loads(backend().info_json())["revision"],"formats":outputs}
+    return {"ok":True,"backend":json.loads(backend().info_json())["revision"],"formats":outputs,
+            "brand_luts": list(BRAND_LUTS)}
 
 
 def main(argv=None):
