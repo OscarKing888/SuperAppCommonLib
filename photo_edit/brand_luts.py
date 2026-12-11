@@ -27,13 +27,40 @@ def brand_lut_path(key):
     return Path(__file__).with_name(collection) / f"{key}.cube"
 
 
-@lru_cache(maxsize=2)
-def load_brand_lut(key):
+def _parse_brand_lut(filename, data):
     from .native import backend
 
-    path = brand_lut_path(key)
-    parsed = json.loads(backend().load_lut_json(path.name, path.read_bytes()))
+    parsed = json.loads(backend().load_lut_json(filename, data.removeprefix(b"\xef\xbb\xbf")))
     return {field: parsed[field] for field in ("name", "size", "lut")}
+
+
+@lru_cache(maxsize=2)
+def _load_builtin(key):
+    path = brand_lut_path(key)
+    return _parse_brand_lut(path.name, path.read_bytes())
+
+
+def load_brand_lut(key):
+    if key in BRAND_LUTS:
+        return _load_builtin(key)
+    from .local_luts import read_local_lut
+    return _parse_brand_lut("local.cube", read_local_lut(key))
+
+
+def _lut_adjustments(lut):
+    from .model import canonical_json
+
+    lookup = dict(lut, tetrahedral=False, dither=False)
+    return canonical_json([{"ColorLookup": lookup}])
+
+
+def validate_brand_lut(filename, data):
+    from .catalog import camera_defaults
+    from .model import canonical_json
+    from .native import backend
+
+    adjustments = _lut_adjustments(_parse_brand_lut(filename, data))
+    backend().validate_json(canonical_json(camera_defaults()), adjustments)
 
 
 def apply_brand_lut(pixels, key, *, cancelled=None):
@@ -47,8 +74,7 @@ def apply_brand_lut(pixels, key, *, cancelled=None):
     check_cancelled(cancelled)
     if pixels.dtype != np.uint16 or pixels.ndim != 3 or pixels.shape[2] != 3 or min(pixels.shape[:2]) == 0:
         raise ValueError("品牌风格 LUT 需要非空的 16 位 sRGB 三通道图像")
-    lookup = dict(load_brand_lut(key), tetrahedral=False, dither=False)
-    adjustments = canonical_json([{"ColorLookup": lookup}])
+    adjustments = _lut_adjustments(load_brand_lut(key))
     camera = canonical_json(camera_defaults())
     height, width = pixels.shape[:2]
     output = np.empty((height, width, 3), dtype=np.uint16)
