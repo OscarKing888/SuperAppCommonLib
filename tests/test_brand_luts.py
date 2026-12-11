@@ -1,7 +1,6 @@
 """随包品牌 LUT 的原始文件、RGB 轴顺序以及两处入口的像素一致性。"""
 import hashlib
 from itertools import product
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -19,16 +18,19 @@ ORIGINAL_HASHES = {
     "land_n": "5d860e1f84eeb7c58f849d91bf01e5b54db10f06e338934e43a183862539f277",
     "land_c": "45da593563ce142029559e5858c19f872e07e78fa9fff79eedae3238fd1c2ac6",
     "land_f": "4075a9960c5b4624d43c89fdc926f843fd910a025dfe5828403b0d2690c27181",
+    "fuji-pro400h": "079d0a2e4b13bfebe6f68c915c9da0b947b8d28c79f4d4d938e1e4136ce8054d",
+    "fuji-astia-100f": "bce2a860ee5416b346d1316327917484943c4d55923abbfc83917036d98550b6",
 }
 
 
 @pytest.mark.parametrize("key", ORIGINAL_HASHES)
 def test_bundled_tables_and_interpolation_against_file(key):
     assert brand_luts.BRAND_LUTS.keys() == ORIGINAL_HASHES.keys()
-    path = Path(brand_luts.__file__).with_name("a1_looks") / f"{key}.cube"
+    path = brand_luts.brand_lut_path(key)
     assert hashlib.sha256(path.read_bytes()).hexdigest() == ORIGINAL_HASHES[key]
     pytest.importorskip("app_common.photo_edit._native")
-    table = np.loadtxt(path, skiprows=5).reshape(33, 33, 33, 3)
+    headers = ("#", "TITLE", "LUT_3D_SIZE", "DOMAIN_MIN", "DOMAIN_MAX")
+    table = np.loadtxt(path, comments=headers, encoding="utf-8").reshape(33, 33, 33, 3)
     pixels = np.random.default_rng(42).integers(0, 65536, (20, 32, 3), dtype=np.uint16)
     pixels[0, :8] = list(product((0, 65535), repeat=3))
     # .cube 文件每行都是 RGB 输出，输入索引则按红、绿、蓝从快到慢变化。

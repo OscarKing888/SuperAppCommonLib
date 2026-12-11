@@ -1,8 +1,13 @@
-"""A1 Looks 的拍鸟和风景预设，输入和输出均为显影后的 SDR sRGB。"""
+"""显影后的 SDR sRGB 图像使用的品牌风格预设。"""
 from functools import lru_cache
 import json
 from pathlib import Path
 
+
+_LUT_ARCHIVE = {
+    "fuji-pro400h": "人像 · 富士 Pro 400H",
+    "fuji-astia-100f": "人像 · 富士 Astia 100F",
+}
 
 BRAND_LUTS = {
     "bird_n": "拍鸟 · 尼康 Standard",
@@ -11,16 +16,22 @@ BRAND_LUTS = {
     "land_n": "风景 · 尼康 Landscape",
     "land_c": "风景 · 佳能 Landscape",
     "land_f": "风景 · 富士 Velvia",
+    **_LUT_ARCHIVE,
 }
+
+
+def brand_lut_path(key):
+    if key not in BRAND_LUTS:
+        raise ValueError(f"未知品牌风格 LUT：{key}")
+    collection = "lut_archive" if key in _LUT_ARCHIVE else "a1_looks"
+    return Path(__file__).with_name(collection) / f"{key}.cube"
 
 
 @lru_cache(maxsize=2)
 def load_brand_lut(key):
     from .native import backend
 
-    if key not in BRAND_LUTS:
-        raise ValueError(f"未知品牌风格 LUT：{key}")
-    path = Path(__file__).with_name("a1_looks") / f"{key}.cube"
+    path = brand_lut_path(key)
     parsed = json.loads(backend().load_lut_json(path.name, path.read_bytes()))
     return {field: parsed[field] for field in ("name", "size", "lut")}
 
