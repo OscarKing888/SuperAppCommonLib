@@ -7,3 +7,6 @@ exif_io/exiftools_mac/exiftool -text -whitespace
 exif_io/exiftools_mac/lib/** -text -whitespace
 exif_io/exiftools_mac/LICENSE -text -whitespace
 exif_io/exiftools_mac/README.upstream -text -whitespace
+
+# Keep the downloaded A1 Looks tables identical on Windows and macOS.
+photo_edit/a1_looks/*.cube -text

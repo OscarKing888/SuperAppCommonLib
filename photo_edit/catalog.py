@@ -9,6 +9,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 import math
 
+from .brand_luts import BRAND_LUTS
+
 
 @dataclass(frozen=True)
 class Scalar:
@@ -227,7 +229,7 @@ def normalize_adjustment(kind: str, value: dict) -> dict:
                 raise ValueError("渐变色标位置必须递增")
             previous = stop[0]
     elif kind == "colorLookup":
-        if result["builtin"] not in ("","warm","cool","tealOrange","bleachBypass","fadedFilm","dayForNight","monoContrast","crossProcess"):
+        if result["builtin"] not in ("","warm","cool","tealOrange","bleachBypass","fadedFilm","dayForNight","monoContrast","crossProcess",*BRAND_LUTS):
             raise ValueError("未知 LUT 预设")
         if result["asset"] is not None:
             asset = result["asset"]

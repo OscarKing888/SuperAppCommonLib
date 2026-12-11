@@ -1,0 +1,53 @@
+"""A1 Looks 的拍鸟和风景预设，输入和输出均为显影后的 SDR sRGB。"""
+from functools import lru_cache
+import json
+from pathlib import Path
+
+
+BRAND_LUTS = {
+    "bird_n": "拍鸟 · 尼康 Standard",
+    "bird_c": "拍鸟 · 佳能 Standard",
+    "bird_f": "拍鸟 · 富士 PROVIA",
+    "land_n": "风景 · 尼康 Landscape",
+    "land_c": "风景 · 佳能 Landscape",
+    "land_f": "风景 · 富士 Velvia",
+}
+
+
+@lru_cache(maxsize=2)
+def load_brand_lut(key):
+    from .native import backend
+
+    if key not in BRAND_LUTS:
+        raise ValueError(f"未知品牌风格 LUT：{key}")
+    path = Path(__file__).with_name("a1_looks") / f"{key}.cube"
+    parsed = json.loads(backend().load_lut_json(path.name, path.read_bytes()))
+    return {field: parsed[field] for field in ("name", "size", "lut")}
+
+
+def apply_brand_lut(pixels, key, *, cancelled=None):
+    """对 RGB16 母片分块使用与调色步骤相同的原生三线性插值。"""
+    import numpy as np
+    from app_common.image_processing_types import check_cancelled
+    from .catalog import camera_defaults
+    from .model import canonical_json
+    from .native import backend
+
+    check_cancelled(cancelled)
+    if pixels.dtype != np.uint16 or pixels.ndim != 3 or pixels.shape[2] != 3 or min(pixels.shape[:2]) == 0:
+        raise ValueError("品牌风格 LUT 需要非空的 16 位 sRGB 三通道图像")
+    lookup = dict(load_brand_lut(key), tetrahedral=False, dither=False)
+    adjustments = canonical_json([{"ColorLookup": lookup}])
+    camera = canonical_json(camera_defaults())
+    height, width = pixels.shape[:2]
+    output = np.empty((height, width, 3), dtype=np.uint16)
+    rows = max(1, 1_048_576 // width)
+    rgba = np.ones((min(rows, height), width, 4), dtype=np.float32)
+    for start in range(0, height, rows):
+        check_cancelled(cancelled)
+        band = pixels[start:start + rows]
+        tile = rgba[:len(band)]
+        np.divide(band, np.float32(65535), out=tile[..., :3])
+        rendered = backend().render(tile, camera, adjustments, 1.0)
+        output[start:start + rows] = np.rint(rendered[..., :3] * 65535)
+    return output
