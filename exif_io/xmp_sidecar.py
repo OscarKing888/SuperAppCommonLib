@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import json
 from collections import OrderedDict
+from dataclasses import dataclass, field
 import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -428,15 +429,19 @@ def complete_xmp_packet(content: bytes) -> bytes:
     return candidate
 
 
-def read_xmp_file(xmp_path: str, *, image_path: str | None = None) -> list[tuple[str, str, str]]:
+def read_xmp_file(xmp_path: str, *, image_path: str | None = None,
+                  content: bytes | None = None, strict: bool = False) -> list[tuple[str, str, str]]:
     """读取一个 XMP 文件，解析所有元数据标签。"""
     try:
-        with open_shared_read(xmp_path) as stream:
-            content = stream.read()
+        if content is None:
+            with open_shared_read(xmp_path) as stream:
+                content = stream.read()
         # Release the Windows handle before allocating/parsing the XML tree.
         # Readers must not prolong a file move or atomic replacement for CPU work.
         root = ET.fromstring(complete_xmp_packet(content))
     except Exception:
+        if strict:
+            raise
         return []
 
     results: list[tuple[str, str, str]] = []
@@ -504,7 +509,7 @@ def _apply_cleared_fields(rows):
     return result
 
 
-def read_xmp_sidecar(image_path: str) -> list[tuple[str, str, str]]:
+def read_xmp_sidecar(image_path: str, *, sample: XmpReadBatch | None = None) -> list[tuple[str, str, str]]:
     """
     读取图片旁的 XMP sidecar 文件，解析所有元数据标签。
 
@@ -514,8 +519,14 @@ def read_xmp_sidecar(image_path: str) -> list[tuple[str, str, str]]:
     - tag_name: XML 局部名称（如 "Title"、"Rating"、"FNumber"）
     - value  : 字符串形式的值
 
-    找不到 sidecar 文件或解析失败时返回空列表。
+    默认找不到 sidecar 文件或解析失败时返回空列表。完整快照传入本轮采样时，
+    沿用已核验的路径，读取或解析失败交给调用方处理，避免误存为空侧车。
     """
+    if sample is not None:
+        xmp_path = sample.sidecars.get(os.path.normpath(image_path))
+        if not xmp_path:
+            return []
+        return read_xmp_file(xmp_path, image_path=image_path, content=sample.packets.get(xmp_path), strict=True)
     from .metadata_identity import resolve_path
     image_path = resolve_path(image_path, refresh=True)[1]
     xmp_path = find_xmp_sidecar(image_path)
@@ -524,13 +535,26 @@ def read_xmp_sidecar(image_path: str) -> list[tuple[str, str, str]]:
     return read_xmp_file(xmp_path, image_path=image_path)
 
 
-def read_xmp_files(sidecars: dict[str, str]) -> dict[str, list]:
+@dataclass
+class XmpReadBatch:
+    """只在一次 worker 读取内共享路径和字节，RAW/JPEG 仍按各自的 RDF 资源解析。"""
+    sidecars: dict[str, str] = field(default_factory=dict)
+    stamps: dict[str, tuple | None] = field(default_factory=dict)
+    packets: dict[str, bytes] = field(default_factory=dict)
+
+
+def read_xmp_files(sidecars: dict[str, str], *, sample: XmpReadBatch | None = None) -> dict[str, list]:
     """批量复用已解析 XMP；软件外修改、原子替换或删除均在读取时核验。"""
     from .metadata_sqlite import get_cache, sidecar_stamp, path_key, XMP_NAMESPACE
     started = perf_counter()
     cache = get_cache()
     revision = cache.revision()
-    stamps = {sidecar: sidecar_stamp(sidecar) for sidecar in set(sidecars.values())}
+    if sample is None:
+        sample = XmpReadBatch()
+    stamps = sample.stamps
+    for sidecar in set(sidecars.values()):
+        if sidecar not in stamps:
+            stamps[sidecar] = sidecar_stamp(sidecar, packets=sample.packets)
     signatures = {image: (path_key(sidecar), stamps[sidecar]) for image, sidecar in sidecars.items()}
     signatures = {image: signature for image, signature in signatures.items() if signature[1] is not None}
     hits = cache.get_many(XMP_NAMESPACE, signatures)
@@ -543,11 +567,14 @@ def read_xmp_files(sidecars: dict[str, str]) -> dict[str, list]:
     for image, sidecar in sidecars.items():
         if image in result:
             continue
-        rows = read_xmp_file(sidecar, image_path=image)
+        rows = read_xmp_file(sidecar, image_path=image, content=sample.packets.get(sidecar))
         result[image] = rows
         signature = signatures.get(image)
-        if rows and signature is not None and sidecar_stamp(sidecar) == signature[1]:
+        if rows and signature is not None:
             pending[image] = (signature, {"rows": rows}, sidecar)
+    # 解析后重新采样，不复用第一次的字节或摘要，避免外部替换时把旧内容标记为新版本。
+    after = {path: sidecar_stamp(path) for path in {entry[2] for entry in pending.values()}}
+    pending = {image: entry for image, entry in pending.items() if after[entry[2]] == entry[0][1]}
     cache.put_many(XMP_NAMESPACE, pending, revision)
     perf_log(_log, "[metadata.xmp.sqlite] paths=%s hits=%s misses=%s elapsed_ms=%.1f",
              len(sidecars), hit_count, len(sidecars) - hit_count, elapsed_ms(started))

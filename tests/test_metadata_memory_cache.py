@@ -162,6 +162,34 @@ def loader_factory(tmp_path, monkeypatch):
     return make, cache, reads
 
 
+def test_first_paint_uses_memory_only_for_missing_or_partial_sql_rows(tmp_path, loader_factory, monkeypatch):
+    from app_common.exif_io.metadata_store import get_store
+
+    make, cache, reads = loader_factory
+    paths = [str(tmp_path / f"白鹭{n}.jpg") for n in range(3)]
+    for path in paths:
+        put(cache, path, {"XMP-dc:Title": "上次的标题", "XMP-xmp:Rating": 5})
+    get_store().remember_many({
+        paths[0]: {"ExifIFD:ISO": 800, "_metadata_complete": True},
+        paths[1]: {"XMP-xmp:Rating": 0, "_metadata_complete": False},
+    }).result(3)
+    lookups = []
+    peek = cache.peek_many
+
+    def track(requested):
+        lookups.extend(requested)
+        return peek(requested)
+
+    monkeypatch.setattr(cache, "peek_many", track)
+    loader = make(paths)
+    loader._emit_cached_snapshot()
+    records = loader._emitted_records
+    assert records[paths[0]]["title"] == "" and records[paths[0]]["iso"] == "800"
+    assert records[paths[1]]["title"] == "上次的标题" and records[paths[1]]["rating"] == 0
+    assert records[paths[2]]["rating"] == 5
+    assert lookups == paths[1:] and not reads
+
+
 @pytest.mark.parametrize("change", ["source", "tags", "report"])
 def test_new_loaders_reuse_hif_and_revalidate_source_tags_report(tmp_path, loader_factory, change):
     make, cache, reads = loader_factory
@@ -245,7 +273,24 @@ def test_failure_and_file_change_during_read_are_not_cached(tmp_path, loader_fac
         return {path: {"SourceFile": path, "ISO": 100}}
 
     monkeypatch.setattr(_workers, "read_batch_metadata", change)
-    make([path])._read_metadata_batch([path])
+    assert make([path])._read_metadata_batch([path])[path]["_metadata_complete"] is False
+    assert cache.stats()["entries"] == 0
+
+
+def test_failed_refresh_keeps_pending_edit_without_marking_old_record_complete(tmp_path, loader_factory, monkeypatch):
+    from app_common.exif_io.metadata_store import get_store
+
+    make, cache, _ = loader_factory
+    photo = tmp_path / "苍鹭.HIF"
+    path = str(photo)
+    photo.write_bytes(b"old photo")
+    assert make([path])._read_metadata_batch([path])[path]["_metadata_complete"]
+    edit = get_store().submit_edit(path, {"title": "已提交鸟名", "rating": 0}).result(3)
+    photo.write_bytes(b"unreadable photo")
+    monkeypatch.setattr(_workers, "read_batch_metadata", lambda *a, **kw: {})
+    provisional = make([path])._read_metadata_batch([path])[path]
+    assert provisional["_metadata_complete"] is False and provisional["_metadata_revision"] == edit.revision
+    assert provisional["XMP-dc:Title"] == "已提交鸟名" and int(provisional["XMP-xmp:Rating"]) == 0
     assert cache.stats()["entries"] == 0
 
 
@@ -268,6 +313,115 @@ def test_unreadable_sidecar_and_cancelled_read_are_not_cached(tmp_path, loader_f
     monkeypatch.setattr(_workers, "read_batch_metadata", cancel)
     assert loader._read_parse_chunk([path])[0] == {}
     assert cache.stats()["entries"] == 0
+
+
+def test_cold_siblings_reuse_sample_but_select_independent_rdf_resources(tmp_path, loader_factory, monkeypatch):
+    from app_common.exif_io import metadata_sqlite, xmp_sidecar
+
+    make, _, _ = loader_factory
+    paths = [str(tmp_path / ("飞鸟" + ext)) for ext in (".ARW", ".JPG")]
+    for path in paths:
+        Path(path).write_bytes(b"photo")
+    sidecar = tmp_path / "飞鸟.XmP"
+    sidecar.write_text(
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<rdf:Description rdf:about="飞鸟.ARW" dc:title="原片鸟名"/>'
+        '<rdf:Description rdf:about="飞鸟.JPG" dc:title="直出鸟名"/></rdf:RDF>', encoding="utf-8")
+    opens = []
+    shared_read = metadata_sqlite.open_shared_read
+
+    def counted(path):
+        opens.append(path)
+        return shared_read(path)
+
+    monkeypatch.setattr(metadata_sqlite, "open_shared_read", counted)
+    monkeypatch.setattr(xmp_sidecar, "open_shared_read", lambda *a: pytest.fail("小侧车应复用已经核验的字节"))
+    batch = make(paths)._read_metadata_batch(paths)
+    assert [batch[p]["XMP-dc:Title"] for p in paths] == ["原片鸟名", "直出鸟名"]
+    # 整批只读三次：首次采样、XML 解析后复核、源文件和报告合并后复核。
+    assert opens == [str(sidecar)] * 3
+
+
+def test_warm_siblings_share_one_digest_and_keep_pending_revision(tmp_path, loader_factory, monkeypatch):
+    from app_common.file_browser import _metadata_memory
+    from app_common.exif_io.metadata_store import get_store
+
+    make, cache, reads = loader_factory
+    paths = [str(tmp_path / ("夜鹭" + ext)) for ext in (".ARW", ".JPG")]
+    for path in paths:
+        Path(path).write_bytes(b"photo")
+    assert PhotoMetaDataXMP().write(paths[0], {"XMP-dc:Title": "侧车鸟名"})
+    make(paths)._read_metadata_batch(paths)
+    store = get_store()
+    edit = store.submit_edit(paths[0], {"title": "已提交的新鸟名"}).result(5)
+    probes = []
+    stamp = _metadata_memory.sidecar_stamp
+
+    def counted(sidecar, **kwargs):
+        probes.append(sidecar)
+        return stamp(sidecar, **kwargs)
+
+    monkeypatch.setattr(_metadata_memory, "sidecar_stamp", counted)
+    monkeypatch.setattr(store, "remember_many", lambda *a, **kw: pytest.fail("重复写入已核验的快照"))
+    monkeypatch.setattr(cache, "lookup", lambda *a, **kw: pytest.fail("命中后不应深复制旧的来源数据"))
+    batch = make(paths)._read_metadata_batch(paths)
+    assert reads == paths and len(probes) == 1
+    assert all(batch[path]["XMP-dc:Title"] == "已提交的新鸟名" for path in paths)
+    assert all(batch[path]["_metadata_revision"] == edit.revision for path in paths)
+    assert PhotoMetaDataXMP().read(paths[0])["XMP-dc:Title"] == "侧车鸟名"
+
+
+def test_file_failure_with_real_sidecar_retries_and_sidecar_wins(tmp_path, monkeypatch):
+    from app_common.exif_io import writer
+    from app_common.exif_io.metadata_store import get_store
+
+    photo = tmp_path / "白鹭.HIF"
+    photo.write_bytes(b"test HEIF")
+    path = str(photo)
+    xmp = PhotoMetaDataXMP()
+    assert xmp.write(path, {"XMP-dc:Title": "白鹭", "XMP-xmp:Rating": 0})
+    assert xmp.read(path)["XMP-dc:Title"] == "白鹭"
+    calls = []
+
+    def embedded(_exe, paths, tags):
+        calls.append(paths)
+        if len(calls) == 1:
+            return {}
+        return {path: {"SourceFile": path, "ExifIFD:ISO": 800, "XMP-dc:Title": "旧内嵌标题",
+                       "XMP-xmp:Rating": 5, "IFD0:XPTitle": "旧标题"}}
+
+    monkeypatch.setattr(writer, "get_exiftool_executable_path", lambda: "test")
+    monkeypatch.setattr(writer, "_batch_read_exiftool", embedded)
+    monkeypatch.setattr(writer, "_batch_read_xmp_sidecar", lambda *_a, **_kw: pytest.fail("不应重复读取侧车"))
+    monkeypatch.setattr(_workers.meta_disk_cache, "get_many", lambda *_a: pytest.fail("HIF 不走快速 EXIF 缓存"))
+    cache = MetadataMemoryCache()
+    loader = _workers.MetadataLoader([path], object(), memory_cache=cache, report_rows_by_path={path: {"title": "报告标题"}})
+    failed = loader._read_parse_chunk([path])[0][path]
+    assert failed["title"] == "白鹭" and failed["_metadata_complete"] is False
+    assert cache.stats()["entries"] == 0 and not get_store().read_many([path])
+    complete = loader._read_parse_chunk([path])[0][path]
+    assert complete["title"] == "白鹭" and complete["iso"] == "800" and complete["rating"] == 0
+    assert loader._read_parse_chunk([path])[0][path] == complete and len(calls) == 2
+    assert xmp.write(path, {"XMP-dc:Title": ""})
+    assert loader._read_parse_chunk([path])[0][path]["title"] == ""
+    assert photo.read_bytes() == b"test HEIF"
+
+
+def test_cancelled_raw_batch_skips_remaining_focus_reads(tmp_path, loader_factory, monkeypatch):
+    make, _, _ = loader_factory
+    paths = [str(tmp_path / f"鸟-{i}.ARW") for i in range(8)]
+    loader = make(paths)
+    reads = []
+
+    def stop_on_first(path):
+        reads.append(path)
+        loader.stop()
+        return {}
+
+    monkeypatch.setattr(_workers, "read_raw_embedded_focus_metadata", stop_on_first)
+    loader._read_raw_embedded_focus_batch(paths)
+    assert reads == paths[:1]
 
 
 def test_raw_report_fast_path_reuses_embedded_focus(tmp_path, loader_factory, monkeypatch):

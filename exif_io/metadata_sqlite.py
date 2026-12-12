@@ -23,7 +23,7 @@ from .shared_read import open_shared_read
 
 _log = get_logger("metadata.sqlite")
 XMP_NAMESPACE = "xmp-v1"
-BROWSER_NAMESPACE = "browser-v2"  # Canon AF 解析升级，失效旧的“无焦点”来源缓存。
+BROWSER_NAMESPACE = "browser-v3"  # 侧车最后覆盖内嵌字段，淘汰可能只含侧车的旧文件读取结果。
 
 
 def path_key(path):
@@ -38,16 +38,28 @@ def file_stamp(path):
         return None
 
 
-def sidecar_stamp(path):
+def sidecar_stamp(path, *, packets=None):
     """Worker-only strong fingerprint; Windows ctime is not a change counter."""
     try:
+        content = None
         with open_shared_read(path) as stream:
             before = os.fstat(stream.fileno())
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            # 仅在本批首轮核验时留存小侧车，供未命中时直接解析。总量至多 8 × 128 KiB。
+            if packets is not None and len(packets) < 8 and before.st_size <= 128 * 1024:
+                content = stream.read(before.st_size + 1)
+                if len(content) != before.st_size:
+                    return None
+                digest = hashlib.sha256(content).hexdigest()
+            else:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
             after = os.fstat(stream.fileno())
         stamp = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
         final = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-        return (*stamp, digest) if stamp == final else None
+        if stamp != final:
+            return None
+        if content is not None:
+            packets[path] = content
+        return (*stamp, digest)
     except OSError:
         return None
 
@@ -99,14 +111,17 @@ class MetadataSQLiteCache:
         sidecar = os.path.splitext(target)[0] + ".xmp"
         return path == target or dependency == sidecar or os.path.splitext(path)[0] == os.path.splitext(target)[0]
 
-    def _current(self, revision, path, dependency="", *, pending=False):
+    def _current(self, revision, path, dependency="", *, pending=()):
         """Called under _lock. An edit must not discard another photo's work."""
         if self._invalidations and revision < self._invalidations[0][0] - 1:
             return False
-        events = [(r, k, t) for r, k, t in self._invalidations if r > revision]
-        if pending:
-            events.extend((self._revision, k, t) for k, t in self._pending_controls)
-        return not any(self._affected(k, t, path, dependency) for _, k, t in events)
+        # 事件按版本递增。大多数请求只需检查最后一项，不为每张照片遍历整个历史。
+        for version, kind, target in reversed(self._invalidations):
+            if version <= revision:
+                break
+            if self._affected(kind, target, path, dependency):
+                return False
+        return not any(self._affected(kind, target, path, dependency) for kind, target in pending)
 
     def get_many(self, namespace, signatures):
         """只读连接不等待写队列；调用者在 metadata worker 中调用。"""
@@ -114,6 +129,9 @@ class MetadataSQLiteCache:
             if self._closed or self._disabled:
                 return {}
             revision = self._revision
+            # WAL 读连接可能拿到删除前的行，而写线程在返回前已提交并移除控制项。
+            # 保留读取开始时尚未完成的失效请求，新到的请求由 revision 检查。
+            pending = tuple(self._pending_controls)
         expected = {path_key(p): (p, encode(s)) for p, s in signatures.items() if s is not None}
         if not expected:
             return {}
@@ -143,8 +161,10 @@ class MetadataSQLiteCache:
             _log.debug("[metadata.sqlite] read fallback path=%r error=%s", str(self.path), exc)
             return {}
         with self._lock:
+            if self._closed or self._disabled:
+                return {}
             result = {p: value for p, value in result.items()
-                      if self._current(revision, path_key(p), dependencies[p], pending=True)}
+                      if self._current(revision, path_key(p), dependencies[p], pending=pending)}
         if result:
             self._enqueue("touch", [(time.time_ns(), namespace, path_key(p)) for p in result], len(result) * 128)
         return result
@@ -207,7 +227,7 @@ class MetadataSQLiteCache:
 
     def invalidate_paths(self, paths):
         """删除成功后的精确失效；仅入队，不读取照片或重新解析侧车。"""
-        keys = tuple(sorted({path_key(path) for path in paths if path}))
+        keys = frozenset(path_key(path) for path in paths if path)
         return bool(keys) and self._enqueue("remove", keys)
 
     def _connect_writer(self):

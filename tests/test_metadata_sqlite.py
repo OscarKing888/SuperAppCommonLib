@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -46,6 +47,40 @@ def test_delete_paths_keeps_other_records_and_rejects_late_put(tmp_path, disk, m
         assert disk.get_many(namespace, signatures) == {kept: {"title": "白鹭"}}
 
 
+def test_read_started_during_delete_cannot_return_row_after_commit(tmp_path, disk, monkeypatch):
+    removed, kept = [str(tmp_path / name) for name in ("删除.jpg", "保留.jpg")]
+    items = {path: ((1,), {"title": Path(path).stem}, None) for path in (removed, kept)}
+    assert disk.put_many(sql.BROWSER_NAMESPACE, items, disk.revision())
+    assert disk.flush()
+    deleting, release = threading.Event(), threading.Event()
+    prune = disk._prune
+
+    def pause_before_commit(conn):
+        deleting.set()
+        if not release.wait(5):
+            raise TimeoutError("等待读取旧行超时")
+        prune(conn)
+
+    def commit_after_read(payload):
+        row = json.loads(payload)
+        if row["title"] == "删除":
+            # WAL 读连接已拿到旧行，此时让写线程提交并撤出待处理失效记录。
+            release.set()
+            assert disk.flush()
+        return row
+
+    monkeypatch.setattr(disk, "_prune", pause_before_commit)
+    monkeypatch.setattr(sql, "json", SimpleNamespace(loads=commit_after_read, dumps=json.dumps))
+    try:
+        assert disk.invalidate_paths([removed])
+        assert deleting.wait(3)
+        rows = disk.get_many(sql.BROWSER_NAMESPACE, {path: (1,) for path in items})
+        assert release.is_set()
+        assert rows == {kept: {"title": "保留"}}
+    finally:
+        release.set()
+
+
 def loader(paths, **kwargs):
     return _workers.MetadataLoader(paths, object(), memory_cache=MetadataMemoryCache(), **kwargs)
 
@@ -65,6 +100,8 @@ def source_reads(monkeypatch):
 
 
 def test_restart_reuses_merged_xmp_and_source_metadata(tmp_path, monkeypatch, disk, source_reads):
+    from app_common.exif_io.metadata_store import get_store
+
     paths = sources(tmp_path)
     PhotoMetaDataXMP().write(paths[0], {"XMP-dc:Title": "飞行中的白鹭"})
     assert disk.flush()
@@ -74,6 +111,7 @@ def test_restart_reuses_merged_xmp_and_source_metadata(tmp_path, monkeypatch, di
     reopened = sql.MetadataSQLiteCache(disk.path)
     monkeypatch.setattr(sql, "_default", reopened)
     monkeypatch.setattr(_workers, "_batch_read_xmp_sidecar", lambda *a, **kw: pytest.fail("SQL hit must skip XML"))
+    monkeypatch.setattr(get_store(), "remember_many", lambda *a, **kw: pytest.fail("不应重复导入相同指纹的快照"))
     try:
         second = loader(paths)._read_parse_chunk(paths)[0]
         assert first == second

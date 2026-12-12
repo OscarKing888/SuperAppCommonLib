@@ -17,11 +17,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time as _time
 from pathlib import Path
 from typing import Callable, Generator
 
 from app_common.image_formats import (
+    HEIF_IMAGE_EXTENSIONS as _HEIF_EXTENSIONS,
     JPEG_IMAGE_EXTENSIONS as _JPEG_EXTENSIONS,
     PHOTOSHOP_IMAGE_EXTENSIONS as _PHOTOSHOP_EXTENSIONS,
     RAW_IMAGE_EXTENSIONS as _RAW_EXTENSIONS,
@@ -41,6 +43,7 @@ RAW_INPROCESS_PREVIEW_MIN_LONG_EDGE = 1600
 # for typical camera JPEGs (2–5 MB), providing 2–5 visible intermediate frames
 # for progressive-encoded files.
 _PROGRESSIVE_CHUNK = 65536  # 64 KB
+_HEIF_OPENER_LOCK = threading.Lock()
 
 # Allow PIL to decode truncated / partially-received JPEG data without raising.
 # This is the standard setting for streaming / progressive decode scenarios.
@@ -293,24 +296,32 @@ def _jpeg_image_is_progressive(img) -> bool:
         return False
 
 
-def _jpeg_file_is_progressive(path: str) -> bool:
+def _ensure_heif_opener(image_module) -> None:
+    # 独立缩略图 worker 可能早于任一宿主的预览模块运行，只串行化首次注册。
+    if "HEIF" in image_module.OPEN:
+        return
+    with _HEIF_OPENER_LOCK:
+        if "HEIF" not in image_module.OPEN:
+            try:
+                from pillow_heif import register_heif_opener
+                register_heif_opener()
+            except ImportError:
+                pass  # 仍允许 Pillow 使用其它已注册的解码器。
+
+
+def _load_pil_thumbnail(path, size, ext):
     try:
         from PIL import Image
+        if ext in _HEIF_EXTENSIONS:
+            _ensure_heif_opener(Image)
         with Image.open(path) as img:
-            return _jpeg_image_is_progressive(img)
+            if ext in _JPEG_EXTENSIONS:
+                _apply_jpeg_draft(img, size)
+            return _pil_to_rgb_thumb(img, size)
     except Exception:
-        return False
-
-
-def _jpeg_bytes_are_progressive(data: bytes | None) -> bool:
-    if not data:
-        return False
-    try:
-        from PIL import Image
-        with Image.open(_io.BytesIO(data)) as img:
-            return _jpeg_image_is_progressive(img)
-    except Exception:
-        return False
+        if ext in _PHOTOSHOP_EXTENSIONS:
+            return load_psd_composite_rgb(path, size)
+        return None
 
 
 def _load_thumbnail_rgb_from_jpeg_bytes(data: bytes | None, size: int) -> tuple[bytes, int, int] | None:
@@ -336,13 +347,7 @@ def load_thumbnail_rgb_fast(path: str, max_size: int = THUMB_FAST_DEFAULT_SIZE) 
     ext = Path(path).suffix.lower()
     if ext not in _JPEG_EXTENSIONS:
         return None
-    try:
-        from PIL import Image
-        img = Image.open(path)
-        _apply_jpeg_draft(img, max_size)
-        return _pil_to_rgb_thumb(img, max_size)
-    except Exception:
-        return None
+    return _load_pil_thumbnail(path, max_size, ext)
 
 
 def load_thumbnail_rgb(path: str, size: int) -> tuple[bytes, int, int] | None:
@@ -354,29 +359,14 @@ def load_thumbnail_rgb(path: str, size: int) -> tuple[bytes, int, int] | None:
     if not path or not os.path.isfile(path):
         return None
     ext = Path(path).suffix.lower()
-    try:
-        from PIL import Image
-    except ImportError:
-        if ext in _PHOTOSHOP_EXTENSIONS:
-            return load_psd_composite_rgb(path, size)
-        return None
-    try:
-        img = None
-        if ext in _RAW_EXTENSIONS:
-            raw_data = get_raw_preview_jpeg(path)
-            if raw_data:
-                result = _load_thumbnail_rgb_from_jpeg_bytes(raw_data, size)
-                if result is not None:
-                    return result
-        if img is None:
-            img = Image.open(path)
-            if ext in _JPEG_EXTENSIONS:
-                _apply_jpeg_draft(img, size)
-        return _pil_to_rgb_thumb(img, size)
-    except Exception:
-        if ext in _PHOTOSHOP_EXTENSIONS:
-            return load_psd_composite_rgb(path, size)
-        return None
+    if ext in _RAW_EXTENSIONS:
+        try:
+            result = _load_thumbnail_rgb_from_jpeg_bytes(get_raw_preview_jpeg(path), size)
+        except Exception:
+            return None
+        if result is not None:
+            return result
+    return _load_pil_thumbnail(path, size, ext)
 
 
 def iter_thumbnail_rgb_progressive(
@@ -407,7 +397,7 @@ def iter_thumbnail_rgb_progressive(
     Callers should REPLACE the displayed thumbnail with each new yield —
     later frames are always better quality.
     """
-    if not path or not os.path.isfile(path):
+    if not path or (stop_fn is not None and stop_fn()) or not os.path.isfile(path):
         return
 
     ext = Path(path).suffix.lower()
@@ -420,35 +410,32 @@ def iter_thumbnail_rgb_progressive(
         return
 
     # ── Obtain the JPEG stream source ───────────────────────────────────────
-    jpeg_bytes: bytes | None = None
-    if ext in _RAW_EXTENSIONS:
-        jpeg_bytes = get_raw_preview_jpeg(path)
-        if jpeg_bytes is None:
-            # Embedded JPEG unavailable → plain load
-            result = load_thumbnail_rgb(path, size)
-            if result:
-                yield result
-            return
-        if not _jpeg_bytes_are_progressive(jpeg_bytes):
-            result = _load_thumbnail_rgb_from_jpeg_bytes(jpeg_bytes, size)
-            if result:
-                yield result
-            return
-    elif not _jpeg_file_is_progressive(path):
-        result = load_thumbnail_rgb(path, size)
+    jpeg_bytes = get_raw_preview_jpeg(path) if ext in _RAW_EXTENSIONS else None
+    if stop_fn is not None and stop_fn():
+        return
+    if ext in _RAW_EXTENSIONS and not jpeg_bytes:
+        # 已确认没有内嵌 JPEG，回退时不要再次调用 LibRaw 和 ExifTool。
+        result = _load_pil_thumbnail(path, size, ext)
+        if result:
+            yield result
+        return
+
+    try:
+        from PIL import Image, ImageFile
+        # 普通 JPEG 的格式判断和 draft 解码共用一次打开，发出像素前就释放文件句柄。
+        with Image.open(_io.BytesIO(jpeg_bytes) if jpeg_bytes else path) as img:
+            progressive = _jpeg_image_is_progressive(img)
+            if not progressive:
+                _apply_jpeg_draft(img, size)
+                result = _pil_to_rgb_thumb(img, size)
+    except Exception:
+        return
+    if not progressive:
         if result:
             yield result
         return
 
     # ── Progressive feed loop ────────────────────────────────────────────────
-    try:
-        from PIL import ImageFile
-    except ImportError:
-        result = load_thumbnail_rgb(path, size)
-        if result:
-            yield result
-        return
-
     parser = ImageFile.Parser()
     last_emit_t = 0.0
     has_intermediate = False  # True once we have emitted at least one partial frame
@@ -535,8 +522,7 @@ def iter_thumbnail_rgb_progressive(
             result = load_thumbnail_rgb(path, size)
     if result:
         yield result
-    elif not has_intermediate:
-        # Parser gave nothing useful → plain fallback
-        fallback = load_thumbnail_rgb(path, size)
+    elif jpeg_bytes is not None and not has_intermediate:
+        fallback = _load_pil_thumbnail(path, size, ext)
         if fallback:
             yield fallback

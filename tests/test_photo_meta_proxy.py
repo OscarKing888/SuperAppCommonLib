@@ -1,9 +1,39 @@
 import os
+import json
 from pathlib import Path
+from subprocess import CompletedProcess
 
 from app_common.exif_io.photo_meta import PhotoMetaDataProxy, PhotoMetaDataReportDB, PhotoMetaDataXMP
 from app_common.exif_io.writer import invalidate_metadata_cache, read_batch_metadata
 from app_common.report_db import PHOTO_COLUMNS, ReportDB
+
+
+def test_partial_exiftool_batch_keeps_good_records_and_only_falls_back_once(monkeypatch, tmp_path):
+    from app_common.exif_io import writer
+
+    paths = [str(tmp_path / name) for name in ("白鹭.hif", "坏图.hif", "丢失.hif")]
+    rows = [{"SourceFile": paths[0], "XMP-dc:Title": "小白鹭"},
+            {"SourceFile": paths[1], "ExifTool:Error": "bad file"},
+            {"SourceFile": paths[2], "Error": "missing"}]
+    sidecars = []
+
+    def fallback(missing):
+        sidecars.extend(missing)
+        return {path: {"SourceFile": path, "XMP-dc:Title": "侧车"} for path in missing}
+
+    monkeypatch.setattr(writer, "_METADATA_CACHE", {})
+    monkeypatch.setattr(writer, "_METADATA_CACHE_MAX", 2)
+    monkeypatch.setattr(writer, "get_exiftool_executable_path", lambda: "exiftool")
+    monkeypatch.setattr(writer, "run_exiftool", lambda *a, **kw: CompletedProcess(
+        [], 1, json.dumps(rows, ensure_ascii=False), "one file could not be read"))
+    monkeypatch.setattr(writer, "_batch_read_xmp_sidecar", fallback)
+    result = writer.read_batch_metadata(paths)
+    assert [result[p]["XMP-dc:Title"] for p in paths] == ["小白鹭", "侧车", "侧车"]
+    assert list(writer._METADATA_CACHE) == paths[-2:]
+    assert sidecars == paths[1:]
+    # 已有的全局合并缓存不能冒充“从原图读取成功”。
+    file_only = writer.read_batch_metadata(paths, include_sidecars=False)
+    assert list(file_only) == paths[:1] and sidecars == paths[1:]
 
 
 class _FakeExifMeta:

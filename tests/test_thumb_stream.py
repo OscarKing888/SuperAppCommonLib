@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+import sys
+import threading
+from types import SimpleNamespace
 
 from PIL import Image
 
@@ -12,6 +16,78 @@ def _jpeg_bytes(size: tuple[int, int], color: tuple[int, int, int], *, progressi
     buffer = BytesIO()
     Image.new("RGB", size, color).save(buffer, format="JPEG", quality=90, progressive=progressive)
     return buffer.getvalue()
+
+
+def test_independent_thumbnail_workers_register_heif_once(monkeypatch, tmp_path):
+    # 不依赖 Viewer 导入时的全局注册，也不改动真实 Pillow 插件表。
+    registry = {k: v for k, v in Image.OPEN.items() if k != "HEIF"}
+    monkeypatch.setattr(Image, "OPEN", registry)
+    calls = []
+    ready = threading.Barrier(6)
+    entered, release = threading.Event(), threading.Event()
+
+    def register():
+        calls.append(threading.get_ident())
+        entered.set()
+        assert release.wait(3)
+        registry["HEIF"] = object()
+
+    def open_heif(path):
+        assert "HEIF" in registry
+        return Image.new("RGB", (600, 400), "blue")
+
+    def thumbnail(path):
+        ready.wait(3)
+        return thumb_stream.load_thumbnail_rgb(str(path), 256)
+
+    monkeypatch.setitem(sys.modules, "pillow_heif", SimpleNamespace(register_heif_opener=register))
+    monkeypatch.setattr(Image, "open", open_heif)
+    paths = [tmp_path / f"白鹭{i}.{ext}" for i, ext in enumerate(("HIF", "heif", "heic") * 2)]
+    for path in paths:
+        path.write_bytes(b"fixture")
+    with ThreadPoolExecutor(6) as pool:
+        futures = [pool.submit(thumbnail, p) for p in paths]
+        try:
+            assert entered.wait(3)
+        finally:
+            release.set()
+        assert [future.result(3)[1:] for future in futures] == [(256, 171)] * len(paths)
+    assert len(calls) == 1
+
+
+def test_baseline_stream_opens_image_only_once_and_releases_before_yield(tmp_path, monkeypatch):
+    image_path = tmp_path / "白鹭.jpg"
+    image_path.write_bytes(_jpeg_bytes((600, 400), (120, 160, 200)))
+    opened = []
+    image_open = Image.open
+
+    def counted(source):
+        image = image_open(source)
+        opened.append(image)
+        return image
+
+    monkeypatch.setattr(Image, "open", counted)
+    frames = thumb_stream.iter_thumbnail_rgb_progressive(str(image_path), 256)
+    assert next(frames)[1:] == (256, 171)
+    assert len(opened) == 1 and opened[0].fp is None
+    assert not list(frames)
+    opened.clear()
+    raw = image_path.with_suffix(".ARW")
+    raw.write_bytes(b"RAW")
+    monkeypatch.setattr(thumb_stream, "get_raw_preview_jpeg", lambda _: image_path.read_bytes())
+    assert len(list(thumb_stream.iter_thumbnail_rgb_progressive(str(raw), 256))) == 1
+    assert len(opened) == 1
+
+
+def test_missing_embedded_preview_does_not_repeat_raw_extraction(tmp_path, monkeypatch):
+    raw = tmp_path / "无预览.ARW"
+    raw.write_bytes(b"unsupported")
+    probes = []
+    monkeypatch.setattr(thumb_stream, "get_raw_preview_jpeg", probes.append)
+    assert list(thumb_stream.iter_thumbnail_rgb_progressive(str(raw), 128, lambda: True)) == []
+    assert probes == []
+    assert list(thumb_stream.iter_thumbnail_rgb_progressive(str(raw), 128)) == []
+    assert probes == [str(raw)]
 
 
 def test_baseline_jpeg_progressive_loader_yields_complete_frame(tmp_path: Path) -> None:

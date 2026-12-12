@@ -54,6 +54,78 @@ def test_successful_photo_without_exif_is_a_complete_cache_hit(store, photo, mon
     assert reader.extract_many_with_xmp_priority([photo])[photo]["_metadata_read_ok"] is True
 
 
+def test_full_batch_without_sidecars_scans_only_before_and_after_read(store, photo, monkeypatch):
+    paths = [photo, *(photo.with_name(f"白鹭{n}.png") for n in range(12))]
+    for peer in paths[1:]:
+        peer.write_bytes(photo.read_bytes())
+    scans = []
+    scandir = os.scandir
+
+    def count_scans(directory):
+        if os.fspath(directory) == str(photo.parent):
+            scans.append(directory)
+        return scandir(directory)
+
+    monkeypatch.setattr(os, "scandir", count_scans)
+    batch = reader.extract_many_with_xmp_priority(paths, mode="off")
+    assert len(batch) == len(paths) and all(row["_metadata_complete"] for row in batch.values())
+    assert len(scans) == 2
+    scans.clear()
+    monkeypatch.setattr(store, "revisions", lambda *a, **kw: pytest.fail("整批命中无需再查询写入版本"))
+    assert reader.extract_many_with_xmp_priority(paths, mode="off") == batch
+    assert len(scans) == 1
+
+
+def test_full_siblings_share_sidecar_sample_and_validate_after_parsing(store, photo, monkeypatch):
+    from app_common.exif_io import metadata_sqlite, xmp_sidecar
+
+    peer = photo.with_suffix(".jpg")
+    peer.write_bytes(photo.read_bytes())
+    sidecar = photo.with_suffix(".XMP")
+    sidecar.write_text(f"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <rdf:Description rdf:about="{photo.name}" dc:title="原图白鹭"/>
+        <rdf:Description rdf:about="{peer.name}" dc:title="另一只白鹭"/>
+    </rdf:RDF>""", encoding="utf-8")
+    opened = []
+    open_shared = metadata_sqlite.open_shared_read
+
+    def track_open(path):
+        opened.append(path)
+        return open_shared(path)
+
+    monkeypatch.setattr(metadata_sqlite, "open_shared_read", track_open)
+    monkeypatch.setattr(xmp_sidecar, "open_shared_read", track_open)
+    batch = reader.extract_many_with_xmp_priority([photo, peer], mode="off")
+    assert [batch[p]["Title"] for p in (photo, peer)] == ["原图白鹭", "另一只白鹭"]
+    assert opened == [str(sidecar), str(sidecar)]
+
+
+def test_full_read_retries_broken_xml_and_accepts_empty_resource(store, photo):
+    sidecar = photo.with_suffix(".xmp")
+    sidecar.write_text("<broken", encoding="utf-8")
+    incomplete = reader.extract_many_with_xmp_priority([photo], mode="off")[photo]
+    assert not incomplete["_metadata_complete"]
+    assert not store.peek(str(photo), profile="full-pillow")
+    assert sidecar.read_text(encoding="utf-8") == "<broken"
+    sidecar.write_text('<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>',
+                       encoding="utf-8")
+    assert reader.extract_many_with_xmp_priority([photo], mode="off")[photo]["_metadata_complete"]
+
+
+def test_full_read_revalidates_legacy_sidecar_row_even_when_source_read_succeeded(store, photo):
+    name = str(photo)
+    assert PhotoMetaDataXMP().write_title(name, "侧车评语")
+    signature = reader.full_metadata_signatures([name])[name]
+    store.remember_many(
+        {name: {"Title": "旧的内嵌值", "_metadata_read_ok": True, "_metadata_complete": True}},
+        profile="full", signatures={name: signature[:3]},
+    ).result()
+    refreshed = reader.read_full_metadata_snapshot([photo], lambda paths: {photo: {"Model": "相机"}})
+    assert refreshed[photo]["Title"] == "侧车评语"
+    assert refreshed[photo]["Model"] == "相机"
+
+
 def test_legacy_sourcefile_only_poison_is_retried(store, photo):
     store.remember_many(
         {str(photo): {"SourceFile": str(photo), "_metadata_complete": True}},
@@ -152,9 +224,9 @@ def test_sidecar_sync_after_xml_read_cannot_return_pre_edit_metadata(store, phot
     original = xmp_sidecar.read_xmp_sidecar
     edited = False
 
-    def read_then_edit(path):
+    def read_then_edit(path, **options):
         nonlocal edited
-        rows = original(path)
+        rows = original(path, **options)
         if not edited:
             edited = True
             store.submit_edit(str(photo), {"title": "已同步的新鸟名"}).result(3)

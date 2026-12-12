@@ -48,6 +48,14 @@ def _snapshot_content(record):
     return {key: value for key, value in record.items() if key != "_metadata_revision"}
 
 
+def _select_by_keys(conn, query, keys):
+    """按去重后的键分批查询，避免目录首屏未命中时逐照片往返 SQL。"""
+    keys = list(dict.fromkeys(keys))
+    for start in range(0, len(keys), 300):
+        chunk = keys[start:start + 300]
+        yield from conn.execute(f"{query} IN ({','.join('?' for _ in chunk)})", chunk)
+
+
 def _subjects(value):
     if isinstance(value, str):
         value = [part.strip() for part in value.split(";")]
@@ -210,6 +218,7 @@ class MetadataStore:
             CREATE INDEX IF NOT EXISTS snapshot_age ON snapshots(touched);
             CREATE TABLE IF NOT EXISTS read_aliases (
                 path TEXT PRIMARY KEY, resource TEXT NOT NULL, touched INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS read_alias_age ON read_aliases(touched);
             CREATE TABLE IF NOT EXISTS snapshot_totals (id INTEGER PRIMARY KEY, count INTEGER NOT NULL, bytes INTEGER NOT NULL);
             INSERT OR IGNORE INTO snapshot_totals SELECT 1,count(*),coalesce(sum(bytes),0) FROM snapshots;
             CREATE TRIGGER IF NOT EXISTS snapshot_insert AFTER INSERT ON snapshots BEGIN
@@ -523,13 +532,10 @@ class MetadataStore:
         """Restore evicted durable aliases using only the local database."""
         lexical = {os.path.normpath(path): lexical_key(path) for path in paths}
         resolved = {key: path_key(key) for key in lexical.values()}
-        missing = [key for key, canonical in resolved.items() if key == canonical]
-        for start in range(0, len(missing), 300):
-            chunk = missing[start:start + 300]
-            for key, canonical in conn.execute(
-                    f"SELECT path,canonical FROM identity_aliases WHERE path IN ({','.join('?' for _ in chunk)})", chunk):
-                resolved[key] = canonical
-                register_alias(key, canonical)
+        missing = (key for key, canonical in resolved.items() if key == canonical)
+        for key, canonical in _select_by_keys(conn, "SELECT path,canonical FROM identity_aliases WHERE path", missing):
+            resolved[key] = canonical
+            register_alias(key, canonical)
         # Keep the complete lookup local even when one batch exceeds the alias
         # LRU capacity; registering later rows must not undo earlier SQL hits.
         return {path: resolved[key] for path, key in lexical.items()}
@@ -537,16 +543,14 @@ class MetadataStore:
     def revisions(self, paths, signatures=None):
         paths = tuple(paths)
         def read(conn):
-            result = {}
             keys = self._cached_path_keys(conn, paths)
-            for path in paths:
-                key = keys[os.path.normpath(path)]
-                resource = self._read_resource(path, signatures, canonical=key)
-                if signatures is None:
-                    alias = conn.execute("SELECT resource FROM read_aliases WHERE path=?", (key,)).fetchone()
-                    resource = alias[0] if alias else resource
-                result[os.path.normpath(path)] = (conn.execute("SELECT revision FROM resources WHERE resource=?", (resource,)).fetchone() or (0,))[0]
-            return result
+            aliases = dict(_select_by_keys(conn, "SELECT path,resource FROM read_aliases WHERE path",
+                                           keys.values())) if signatures is None else {}
+            resources = {path: aliases.get(key) or self._read_resource(path, signatures, canonical=key)
+                         for path, key in keys.items()}
+            versions = dict(_select_by_keys(conn, "SELECT resource,revision FROM resources WHERE resource",
+                                            resources.values()))
+            return {path: versions.get(resource, 0) for path, resource in resources.items()}
         return self._call(read)
 
     def read_many(self, paths, profile="browser", signatures=None):
@@ -581,15 +585,19 @@ class MetadataStore:
                     record["SourceFile"] = original
                     result[original] = record
             if profile == "browser" and signatures is None:
-                for key, original in originals.items():
-                    if original in result:
-                        continue
-                    alias = conn.execute("SELECT resource FROM read_aliases WHERE path=?", (key,)).fetchone()
-                    resource = alias[0] if alias else resource_key(key)
-                    pending = conn.execute("SELECT revision,fields,subjects FROM outbox WHERE resource=?", (resource,)).fetchone()
+                missing = {key: original for key, original in originals.items() if original not in result}
+                aliases = dict(_select_by_keys(conn, "SELECT path,resource FROM read_aliases WHERE path", missing))
+                resources = {original: aliases.get(key) or resource_key(key) for key, original in missing.items()}
+                # 同 stem 的多张照片可共享一个待写资源，但各自保留独立的显示路径和字段副本。
+                edits = {resource: (revision, json.loads(fields), json.loads(subjects))
+                         for resource, revision, fields, subjects in _select_by_keys(
+                             conn, "SELECT resource,revision,fields,subjects FROM outbox WHERE resource",
+                             resources.values())}
+                for original, resource in resources.items():
+                    pending = edits.get(resource)
                     if pending:
                         record = apply_fields({"SourceFile": original, "_metadata_complete": False},
-                                              json.loads(pending[1]), json.loads(pending[2]))
+                                              pending[1], pending[2])
                         record["_metadata_revision"], record["_metadata_resource"] = pending[0], resource
                         result[original] = record
             return result, canonical
@@ -696,7 +704,11 @@ class MetadataStore:
                 conn.execute("INSERT INTO read_aliases VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET resource=excluded.resource,touched=excluded.touched",
                              (path_key(path), resource, time.time_ns()))
             self._prune(conn)
-            conn.execute("DELETE FROM read_aliases WHERE path IN (SELECT path FROM read_aliases ORDER BY touched DESC LIMIT -1 OFFSET ?)", (self.max_entries,))
+            # 小批次可能只有 1–8 张。未超限时不排序，超限只按时间索引取最旧的几行。
+            excess = conn.execute("SELECT count(*) FROM read_aliases").fetchone()[0] - self.max_entries
+            if excess > 0:
+                conn.execute("DELETE FROM read_aliases WHERE rowid IN (SELECT rowid FROM read_aliases ORDER BY touched LIMIT ?)",
+                             (excess,))
             overlays = {}
             for resource in advanced:
                 revision = conn.execute("SELECT revision FROM resources WHERE resource=?", (resource,)).fetchone()[0]
@@ -989,12 +1001,9 @@ class MetadataStore:
         resources = set(resources)
         def read(conn):
             matched = {original for key, original in originals.items() if resource_key(key) in resources}
-            keys = list(originals)
-            for start in range(0, len(keys), 300):
-                chunk = keys[start:start + 300]
-                for path, resource in conn.execute(f"SELECT path,resource FROM read_aliases WHERE path IN ({','.join('?' for _ in chunk)})", chunk):
-                    if resource in resources:
-                        matched.add(originals[path])
+            for path, resource in _select_by_keys(conn, "SELECT path,resource FROM read_aliases WHERE path", originals):
+                if resource in resources:
+                    matched.add(originals[path])
             return [path for path in originals.values() if path in matched]
         return self._call(read)
 

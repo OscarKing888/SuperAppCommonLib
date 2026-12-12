@@ -9,8 +9,8 @@ import sys
 import threading
 from time import monotonic
 
-from app_common.exif_io.xmp_sidecar import find_xmp_sidecars
-from app_common.exif_io.metadata_sqlite import sidecar_stamp
+from app_common.exif_io.xmp_sidecar import XmpReadBatch, find_xmp_sidecars
+from app_common.exif_io.metadata_sqlite import BROWSER_NAMESPACE, sidecar_stamp
 from app_common.superviewer_user_options import METADATA_MEMORY_DEFAULT_MB
 
 
@@ -26,7 +26,7 @@ def _file_stamp(path: str) -> tuple | None:
         return None
 
 
-def metadata_signatures(paths, tags, report_rows, *, directory_index=None) -> dict:
+def metadata_signatures(paths, tags, report_rows, *, directory_index=None, sample: XmpReadBatch | None = None) -> dict:
     """保留共享侧车的大小写、派生文件及父目录查找语义，不解析 XML。"""
     from app_common.exif_io.metadata_store import get_store
 
@@ -35,20 +35,27 @@ def metadata_signatures(paths, tags, report_rows, *, directory_index=None) -> di
     paths = tuple(paths)
     get_store().prepare_paths(paths, refresh=True)
     sidecars = find_xmp_sidecars(paths, directory_index=directory_index)
+    if sample is not None:
+        sample.sidecars = sidecars
     signatures = {}
+    tag_signature = tuple(sorted(tags))
+    stamps = sample.stamps if sample is not None else {}
     for path in paths:
         norm = os.path.normpath(path)
         source_stamp = _file_stamp(path)
         if source_stamp is None:
             continue  # 缺失/不可读的源文件不可成为长期命中。
         sidecar = sidecars.get(norm)
-        sidecar_signature = sidecar_stamp(sidecar) if sidecar else None
+        # RAW、JPEG 及导出件可能共用侧车。仅在本次采样中复用摘要，读后复核仍重新采样。
+        if sidecar and sidecar not in stamps:
+            stamps[sidecar] = sidecar_stamp(sidecar, packets=sample.packets if sample is not None else None)
+        sidecar_signature = stamps.get(sidecar)
         if sidecar and sidecar_signature is None:
             continue
         row = report_rows.get(norm, {})
         signatures[norm] = (
             source_stamp, (_path_key(sidecar), sidecar_signature) if sidecar else None,
-            tuple(sorted(tags)), tuple(sorted((str(k), repr(v)) for k, v in row.items())),
+            tag_signature, tuple(sorted((str(k), repr(v)) for k, v in row.items())), BROWSER_NAMESPACE,
         )
     return signatures
 
@@ -187,8 +194,8 @@ class MetadataMemoryCache:
             self._bytes += size
             self._evict_to_limits()
 
-    def touch(self, path, signature):
-        """Touch an entry without copying its payload; safe for GUI bookkeeping."""
+    def touch(self, path, signature, *, drop_stale=False):
+        """只更新 LRU。worker 核验指纹后还可丢弃失效记录，GUI 查看快照时保留。"""
         key = _path_key(path)
         with self._lock:
             now = self._clock()
@@ -199,6 +206,8 @@ class MetadataMemoryCache:
             if found:
                 entry.touched = now
                 queue.move_to_end(key)
+            elif drop_stale and entry is not None:
+                self._drop(queue, key)
             return found, self._generation
 
     @staticmethod

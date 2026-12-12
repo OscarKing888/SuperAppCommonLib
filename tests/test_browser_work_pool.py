@@ -11,6 +11,112 @@ from app_common.file_browser._work_action import MetadataReadAction, ThumbnailAc
 from app_common.file_browser._work_policy import WorkKind
 
 
+def test_constructor_failure_shuts_down_started_workers(monkeypatch):
+    started = []
+    real_start = threading.Thread.start
+
+    def limited_start(worker):
+        if len(started) == 2:
+            raise RuntimeError("no threads")
+        real_start(worker)
+        started.append(worker)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(threading.Thread, "start", limited_start)
+        with pytest.raises(RuntimeError, match="no threads"):
+            BrowserWorkPool(5, 2)
+    assert len(started) == 2 and all(not thread.is_alive() for thread in started)
+
+
+def test_cancel_with_busy_pool_removes_job_and_notifies_waiters():
+    pool = BrowserWorkPool(3, 2)
+    gate, started = threading.Event(), threading.Event()
+    try:
+        active = pool.submit(lambda: (started.set(), gate.wait(5)), priority=VISIBLE)
+        assert started.wait(2)
+        first = pool.submit(lambda: "new", priority=VISIBLE)
+        stale = pool.submit(lambda: "stale", priority=PREFETCH)
+        direct = pool.submit(lambda: "cancelled", priority=PERSISTENT)
+        pool.cancel(stale)
+        assert direct.cancel()
+        pool.cancel_pending()
+        assert pool.snapshot()["thumbnail_queued"] == 1
+        assert not wait([stale, direct], timeout=1).not_done
+        pool.cancel(active)
+        assert active.running()
+        gate.set()
+        assert first.result(2) == "new"
+    finally:
+        gate.set()
+        assert pool.shutdown(timeout=3)
+
+
+def test_cancellation_callback_can_submit_replacement_without_dropping_it():
+    pool = BrowserWorkPool(3, 2)
+    started, release, stale = threading.Event(), threading.Event(), threading.Event()
+    replacements = []
+    try:
+        pool.submit(lambda: (started.set(), release.wait(4)), priority=VISIBLE)
+        assert started.wait(2)
+        old = pool.submit(lambda: "旧图", priority=PREFETCH, cancelled=stale.is_set)
+
+        def replace(_):
+            pool.cancel_pending()
+            replacements.append(pool.submit(lambda: "新图", priority=VISIBLE))
+
+        old.add_done_callback(replace)
+        stale.set()
+        pool.cancel_pending()
+        assert old.cancelled() and len(replacements) == 1
+        assert not wait([old], timeout=1).not_done
+        release.set()
+        assert replacements[0].result(2) == "新图"
+    finally:
+        release.set()
+        assert pool.shutdown(timeout=3)
+
+
+def test_worker_cancelling_heap_head_can_reenter_cancel_pending(monkeypatch):
+    pool = BrowserWorkPool(3, 2)
+    stale = threading.Event()
+    failures = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: failures.append(args.exc_value))
+    try:
+        # 让 worker 从两个过期任务开头的同一堆取下一项，第一项的回调会清理第二项。
+        with pool._condition:
+            first = pool.submit(lambda: 1, cancelled=stale.is_set)
+            second = pool.submit(lambda: 2, cancelled=stale.is_set)
+            first.add_done_callback(lambda _: pool.cancel_pending())
+            current = pool.submit(lambda: 3)
+            stale.set()
+        assert current.result(2) == 3
+        assert first.cancelled() and second.cancelled()
+        assert not wait([first, second], timeout=1).not_done
+    finally:
+        assert pool.shutdown(timeout=3)
+    assert not failures
+
+
+def test_idle_pool_does_not_retain_completed_action_or_result():
+    import weakref
+
+    class Payload:
+        pass
+
+    pool = BrowserWorkPool(3, 2)
+    try:
+        released_action, released_result = threading.Event(), threading.Event()
+        action = MetadataReadAction(lambda paths: Payload(), ["a.jpg"])
+        weakref.finalize(action, released_action.set)
+        future = pool.submit_action(action, kind=WorkKind.METADATA)
+        value = future.result(2)
+        weakref.finalize(value, released_result.set)
+        del action, value, future
+        assert released_action.wait(2) and released_result.wait(2)
+    finally:
+        assert pool.shutdown(timeout=3)
+
+
 def test_thumbnail_priority_and_two_reserved_metadata_workers():
     pool = BrowserWorkPool(3, 2)
     blocked = threading.Event()

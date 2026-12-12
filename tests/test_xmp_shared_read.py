@@ -71,6 +71,22 @@ def test_xml_parse_releases_file_before_parsing(tmp_path, monkeypatch):
     assert path.read_bytes() == b"replacement"
 
 
+def test_xmp_samples_are_bounded_and_large_sidecars_remain_readable(tmp_path):
+    packets = {}
+    for i in range(9):
+        path = tmp_path / f"白鹭-{i}.xmp"
+        path.write_bytes(XMP)
+        assert metadata_sqlite.sidecar_stamp(path, packets=packets) == metadata_sqlite.sidecar_stamp(path)
+    assert len(packets) == 8
+    large = tmp_path / "长描述.xmp"
+    large.write_bytes(XMP + b" " * (128 * 1024))
+    sample = xmp_sidecar.XmpReadBatch()
+    source = str(large.with_suffix(".ARW"))
+    rows = xmp_sidecar.read_xmp_files({source: str(large)}, sample=sample)
+    assert ("XMP-dc", "title", "中文鸟名") in rows[source]
+    assert not sample.packets
+
+
 def test_shared_read_reports_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         open_shared_read(tmp_path / "missing.xmp")

@@ -516,7 +516,7 @@ def _xmp_rows_to_flat_dict(path: str, xmp_rows: list) -> dict:
 def _batch_read_exiftool(et_path: str, paths: list, extra_tags: list | None) -> dict:
     """
     单次 exiftool 调用批量读取多个文件的元数据。
-    exiftool 默认会自动合并同名 XMP sidecar，无需额外处理。
+    这里只查询传入的文件，侧车由调用方按读取策略合并。
     返回 {os.path.normpath(path): raw_rec_dict}。
     """
     tag_args = [
@@ -550,12 +550,13 @@ def _batch_read_exiftool(et_path: str, paths: list, extra_tags: list | None) -> 
             if 'cancelled' not in detail.lower():
                 _log.warning('[metadata.exiftool] batch failed paths=%s first=%r: %s',
                              len(paths), paths[0] if paths else '', detail[:500])
-        if cp.returncode == 0 and (cp.stdout or "").strip():
+        # 一张照片损坏或移走也可能产生非零退出码，保留同批其它照片的有效记录。
+        if (cp.stdout or "").strip():
             records = json.loads(cp.stdout)
             paths_norm = {os.path.normpath(p) for p in paths}
             for rec in records:
                 src = os.path.normpath(rec.get("SourceFile", ""))
-                if src in paths_norm:
+                if src in paths_norm and not (rec.get("Error") or rec.get("ExifTool:Error")):
                     _apply_browser_metadata_aliases(rec)
                     result[src] = rec
     except Exception:
@@ -563,7 +564,7 @@ def _batch_read_exiftool(et_path: str, paths: list, extra_tags: list | None) -> 
     return result
 
 
-def _batch_read_xmp_sidecar(paths: list, *, directory_index=None) -> dict:
+def _batch_read_xmp_sidecar(paths: list, *, directory_index=None, sample=None) -> dict:
     """
     逐文件读取 XMP sidecar，转换为 exiftool 风格平坦字典。
     返回 {os.path.normpath(path): flat_dict}（无 sidecar 的文件也有空条目）。
@@ -573,10 +574,14 @@ def _batch_read_xmp_sidecar(paths: list, *, directory_index=None) -> dict:
     batch_t0 = perf_counter()
     result: dict = {}
     find_t0 = perf_counter()
-    sidecars_by_norm = find_xmp_sidecars([os.path.normpath(path) for path in paths], directory_index=directory_index)
+    if sample is None:
+        sidecars_by_norm = find_xmp_sidecars(paths, directory_index=directory_index)
+    else:
+        sidecars_by_norm = {norm: sample.sidecars[norm] for path in paths
+                            if (norm := os.path.normpath(path)) in sample.sidecars}
     find_ms = elapsed_ms(find_t0)
     read_t0 = perf_counter()
-    rows_by_norm = read_xmp_files(sidecars_by_norm)
+    rows_by_norm = read_xmp_files(sidecars_by_norm, sample=sample) if sidecars_by_norm else {}
     read_ms = elapsed_ms(read_t0)
     flatten_ms = 0.0
     parsed_files = 0
@@ -620,7 +625,8 @@ def _summarize_rec_for_log(rec: dict) -> str:
     return "键数=%s 标题=%r Rating=%s Pick=%s" % (key_count, (title[:40] + "..." if title and len(str(title)) > 40 else title), rating, pick)
 
 
-def read_batch_metadata(paths: list, tags: list | None = None, use_cache: bool = True) -> dict:
+def read_batch_metadata(paths: list, tags: list | None = None, use_cache: bool = True, *,
+                        include_sidecars: bool = True) -> dict:
     """
     批量读取多个图像文件的元数据（API 透明，调用方无需感知数据来源）。
 
@@ -636,6 +642,7 @@ def read_batch_metadata(paths: list, tags: list | None = None, use_cache: bool =
         paths : 图像文件路径列表。
         tags  : 要提取的 exiftool 标签；None 表示使用 DEFAULT_METADATA_TAGS。
         use_cache : 是否使用 path 级内存缓存；自定义 tag 集建议关闭，避免与默认缓存互串。
+        include_sidecars : 浏览器已单独读取侧车时设为 False，只返回文件内字段，跳过合并缓存。
 
     返回：
         dict  : { os.path.normpath(path) : flat_dict }，flat_dict 为 exiftool -G1 风格。
@@ -643,6 +650,7 @@ def read_batch_metadata(paths: list, tags: list | None = None, use_cache: bool =
     if not paths:
         return {}
 
+    use_cache = use_cache and include_sidecars
     probe_t0 = perf_counter()
     cache_t0 = perf_counter()
     result = {}
@@ -700,6 +708,9 @@ def read_batch_metadata(paths: list, tags: list | None = None, use_cache: bool =
 
     exiftool_ms = elapsed_ms(exiftool_t0)
 
+    if not include_sidecars:
+        return new_result
+
     exiftool_norms = set(new_result.keys())
     missing = [p for p in uncached if os.path.normpath(p) not in new_result]
     sidecar_fallback_ms = 0.0
@@ -726,7 +737,7 @@ def read_batch_metadata(paths: list, tags: list | None = None, use_cache: bool =
     )
     need_merge = [
         p for p in uncached
-        if os.path.normpath(p) in new_result
+        if os.path.normpath(p) in exiftool_norms
         and not any(new_result[os.path.normpath(p)].get(f) for f in _XMP_INDICATORS)
     ]
     sidecar_merge_ms = 0.0
@@ -764,11 +775,10 @@ def read_batch_metadata(paths: list, tags: list | None = None, use_cache: bool =
     if use_cache:
         cache_store_t0 = perf_counter()
         with _METADATA_CACHE_LOCK:
-            while len(_METADATA_CACHE) + len(new_result) > _METADATA_CACHE_MAX:
-                first = next(iter(_METADATA_CACHE))
-                del _METADATA_CACHE[first]
             for norm, rec in new_result.items():
                 _METADATA_CACHE[norm] = rec.copy()
+            while len(_METADATA_CACHE) > _METADATA_CACHE_MAX:
+                del _METADATA_CACHE[next(iter(_METADATA_CACHE))]
         cache_store_ms = elapsed_ms(cache_store_t0)
     perf_log(
         _log,

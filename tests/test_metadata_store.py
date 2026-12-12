@@ -32,6 +32,38 @@ def photo(tmp_path, name="白鹭.JPG"):
     return str(result)
 
 
+def test_missing_snapshot_and_revision_queries_scale_with_batches(store, tmp_path):
+    jpg, raw = photo(tmp_path), photo(tmp_path, "白鹭.ARW")
+    pending = store.submit_edit(jpg, {"title": "尚未同步"}).result(5)
+    store.refresh_scope(str(tmp_path)).result(5)
+    paths = [jpg, *(str(tmp_path / f"照片{i}.JPG") for i in range(630)), raw]
+    statements = []
+    store._call(lambda conn: conn.set_trace_callback(statements.append))
+    try:
+        records = store.read_many(paths)
+        revisions = store.revisions(paths)
+    finally:
+        store._call(lambda conn: conn.set_trace_callback(None))
+    assert set(records) == {jpg, raw}
+    for path in (raw, jpg):
+        assert records[path]["SourceFile"] == path and records[path]["Title"] == "尚未同步"
+        assert revisions[path] == pending.revision
+    assert revisions[paths[1]] == 0
+    assert len([s for s in statements if s.startswith("SELECT")]) <= 24
+
+
+def test_read_alias_eviction_keeps_recent_paths_and_durable_edits(store, tmp_path):
+    store.max_entries = 2
+    first, second, third = (photo(tmp_path, f"{n}.JPG") for n in range(3))
+    edit = store.submit_edit(first, {"title": "已提交"}).result(5)
+    store.remember_many({second: {"ISO": 100}}).result(5)
+    store.remember_many({third: {"ISO": 200}}).result(5)
+    aliases = store._call(lambda conn: dict(conn.execute("SELECT path,resource FROM read_aliases")))
+    assert set(aliases.values()) == {resource_key(second), resource_key(third)}
+    assert store.read_many([first])[first]["Title"] == "已提交"
+    assert store.revisions([first])[first] == edit.revision
+
+
 def test_direct_write_receipt_belongs_to_that_write_not_a_later_edit(store, tmp_path):
     from app_common.exif_io.metadata_store import write_with_published_revision
     path = photo(tmp_path)

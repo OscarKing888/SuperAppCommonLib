@@ -17,6 +17,7 @@ import concurrent.futures as _futures
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 import html
 import io as _io
@@ -679,29 +680,31 @@ def _metadata_species_text(meta: dict | None) -> str:
     )
 
 
-def _metadata_value_from_candidates(meta: dict | None, *keys: str):
-    """Return first non-empty metadata value, including report/superpicky aliases."""
-    if not isinstance(meta, dict):
-        return ""
-    values = []
-    seen: set[str] = set()
+@lru_cache(maxsize=512)
+def _metadata_candidate_keys(keys: tuple[str, ...]) -> tuple[str, ...]:
+    """列定义反复使用同一组别名；只缓存查找顺序，不保留任何照片内容。"""
+    candidates = {}
     for key in keys:
         text = str(key or "").strip()
-        if not text or text in seen:
+        if not text or text in candidates:
             continue
-        if ":" not in text and not text.startswith("report."):
-            superpicky_key = f"XMP-superpicky:{text}"
-            if superpicky_key not in seen:
-                seen.add(superpicky_key)
-                values.append(meta.get(superpicky_key))
-        seen.add(text)
-        values.append(meta.get(text))
-        if ":" not in text and not text.startswith("report."):
-            report_key = f"report.{text}"
-            if report_key not in seen:
-                seen.add(report_key)
-                values.append(meta.get(report_key))
-    return _first_non_empty(*values)
+        if ":" in text or text.startswith("report."):
+            candidates[text] = None
+        else:
+            candidates[f"XMP-superpicky:{text}"] = None
+            candidates[text] = None
+            candidates[f"report.{text}"] = None
+    return tuple(candidates)
+
+
+def _metadata_value_from_candidates(meta: dict | None, *keys: str):
+    """Return first non-empty metadata value, including report/superpicky aliases."""
+    if isinstance(meta, dict):
+        for key in _metadata_candidate_keys(keys):
+            value = meta.get(key)
+            if value is not None and str(value).strip():
+                return value
+    return ""
 
 
 def _metadata_text_from_candidates(meta: dict | None, *keys: str) -> str:
@@ -838,109 +841,64 @@ def _format_score_value(raw) -> str:
         return text
 
 
+# 列显示和合并报告共用同一组别名，先确定原图实际提供了哪些拍摄值。
+_CAPTURE_FIELD_KEYS = {
+    "shutter_speed": (
+        "XMP-exif:ExposureTime", "shutter", "shutter_speed", "ExposureTime", "ShutterSpeed",
+        "Composite:ShutterSpeed", "ExifIFD:ExposureTime", "EXIF:ExposureTime",
+    ),
+    "aperture": (
+        "XMP-exif:FNumber", "aperture", "FNumber", "Aperture", "Composite:Aperture", "ExifIFD:FNumber",
+        "EXIF:FNumber",
+    ),
+    "iso": (
+        "XMP-exif:PhotographicSensitivity", "XMP-exif:ISOSpeedRatings", "iso", "ISO",
+        "PhotographicSensitivity", "ISOSpeedRatings", "ExifIFD:ISO", "EXIF:ISO", "EXIF:ISOSpeedRatings",
+    ),
+    "focal_length": (
+        "XMP-exif:FocalLength", "focal_length", "FocalLength", "Composite:FocalLength",
+        "ExifIFD:FocalLength", "EXIF:FocalLength",
+    ),
+    "camera_model": (
+        "XMP-tiff:Model", "camera_model", "CameraModelName", "Model", "IFD0:Model", "EXIF:Model",
+    ),
+    "lens_model": (
+        "XMP-aux:LensModel", "XMP-aux:Lens", "XMP-exifEX:LensModel", "lens_model", "LensModel", "Lens",
+        "Composite:LensModel", "ExifIFD:LensModel", "EXIF:LensModel",
+    ),
+    "date_time_original": (
+        "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate", "date_time_original", "DateTimeOriginal",
+        "SubSecDateTimeOriginal", "CreateDate", "ExifIFD:DateTimeOriginal", "EXIF:DateTimeOriginal",
+    ),
+}
+
+
 def _metadata_shutter_text(meta: dict | None) -> str:
-    return _format_shutter_value(
-        _metadata_value_from_candidates(
-            meta,
-            "XMP-exif:ExposureTime",
-            "shutter",
-            "shutter_speed",
-            "ExposureTime",
-            "ShutterSpeed",
-            "Composite:ShutterSpeed",
-            "ExifIFD:ExposureTime",
-            "EXIF:ExposureTime",
-        )
-    )
+    return _format_shutter_value(_metadata_value_from_candidates(meta, *_CAPTURE_FIELD_KEYS["shutter_speed"]))
 
 
 def _metadata_aperture_text(meta: dict | None) -> str:
-    return _format_aperture_value(
-        _metadata_value_from_candidates(
-            meta,
-            "XMP-exif:FNumber",
-            "aperture",
-            "FNumber",
-            "Aperture",
-            "Composite:Aperture",
-            "ExifIFD:FNumber",
-            "EXIF:FNumber",
-        )
-    )
+    return _format_aperture_value(_metadata_value_from_candidates(meta, *_CAPTURE_FIELD_KEYS["aperture"]))
 
 
 def _metadata_iso_text(meta: dict | None) -> str:
-    return _format_iso_value(
-        _metadata_value_from_candidates(
-            meta,
-            "XMP-exif:PhotographicSensitivity",
-            "XMP-exif:ISOSpeedRatings",
-            "iso",
-            "ISO",
-            "PhotographicSensitivity",
-            "ISOSpeedRatings",
-            "ExifIFD:ISO",
-            "EXIF:ISO",
-            "EXIF:ISOSpeedRatings",
-        )
-    )
+    return _format_iso_value(_metadata_value_from_candidates(meta, *_CAPTURE_FIELD_KEYS["iso"]))
 
 
 def _metadata_focal_length_text(meta: dict | None) -> str:
-    return _format_focal_length_value(
-        _metadata_value_from_candidates(
-            meta,
-            "XMP-exif:FocalLength",
-            "focal_length",
-            "FocalLength",
-            "Composite:FocalLength",
-            "ExifIFD:FocalLength",
-            "EXIF:FocalLength",
-        )
-    )
+    return _format_focal_length_value(_metadata_value_from_candidates(meta, *_CAPTURE_FIELD_KEYS["focal_length"]))
 
 
 def _metadata_camera_model_text(meta: dict | None) -> str:
-    return _metadata_text_from_candidates(
-        meta,
-        "XMP-tiff:Model",
-        "camera_model",
-        "CameraModelName",
-        "Model",
-        "IFD0:Model",
-        "EXIF:Model",
-    )
+    return _metadata_text_from_candidates(meta, *_CAPTURE_FIELD_KEYS["camera_model"])
 
 
 def _metadata_lens_model_text(meta: dict | None) -> str:
-    return _metadata_text_from_candidates(
-        meta,
-        "XMP-aux:LensModel",
-        "XMP-aux:Lens",
-        "XMP-exifEX:LensModel",
-        "lens_model",
-        "LensModel",
-        "Lens",
-        "Composite:LensModel",
-        "ExifIFD:LensModel",
-        "EXIF:LensModel",
-    )
+    return _metadata_text_from_candidates(meta, *_CAPTURE_FIELD_KEYS["lens_model"])
 
 
 def _metadata_capture_time_text(meta: dict | None) -> str:
-    return _format_capture_time_value(
-        _metadata_value_from_candidates(
-            meta,
-            "XMP-exif:DateTimeOriginal",
-            "XMP-xmp:CreateDate",
-            "date_time_original",
-            "DateTimeOriginal",
-            "SubSecDateTimeOriginal",
-            "CreateDate",
-            "ExifIFD:DateTimeOriginal",
-            "EXIF:DateTimeOriginal",
-        )
-    )
+    return _format_capture_time_value(_metadata_value_from_candidates(meta, *_CAPTURE_FIELD_KEYS["date_time_original"]))
 
 
 def _metadata_sharpness_text(meta: dict | None) -> str:
@@ -1645,15 +1603,6 @@ def _existing_preview_cache_path_for_file(path: str, current_dir: str | None) ->
     return ""
 
 
-def _persistent_thumb_cache_dir(current_dir: str | None, size: int) -> str:
-    if not current_dir:
-        return ""
-    superpicky_dir = _find_superpicky_dir(current_dir)
-    if not superpicky_dir:
-        return ""
-    return os.path.join(superpicky_dir, "thumb_cache", _persistent_thumb_cache_dirname(size))
-
-
 def _persistent_thumb_cache_filename_for_file(path: str, current_dir: str | None = None) -> str:
     """生成平铺缓存文件名，优先保留相对路径信息以避免子目录重名冲突。"""
     norm_path = os.path.normpath(path)
@@ -1681,6 +1630,36 @@ def _persistent_thumb_cache_filename_for_file(path: str, current_dir: str | None
     return f"{name}.thumb.jpg"
 
 
+@dataclass(frozen=True)
+class _PersistentThumbPaths:
+    """一张照片一次查找/生成共用的路径；不跨任务缓存，允许期间新增更近的目录。"""
+
+    source: str
+    scope: str
+    filename: str
+
+    @classmethod
+    def resolve(cls, path, current_dir, selected_dir):
+        scope = ""
+        if path:
+            scope = (_find_cache_superpicky_dir_for_file(path, selected_dir)
+                     if selected_dir else _find_superpicky_dir(current_dir or ""))
+        filename = _persistent_thumb_cache_filename_for_file(path, os.path.dirname(scope) or current_dir) if scope else ""
+        return cls(path, scope, filename)
+
+    def target(self, size):
+        if not self.scope:
+            return ""
+        return os.path.join(self.scope, "thumb_cache", _persistent_thumb_cache_dirname(size), self.filename)
+
+    def legacy(self, size):
+        if not self.scope:
+            return []
+        directory = os.path.join(self.scope, "cache", f"thumb_cache_{int(size)}")
+        digest = hashlib.sha1(_path_key(self.source).encode("utf-8")).hexdigest()
+        return [os.path.join(directory, self.filename), os.path.join(directory, digest[:2], f"{digest}.jpg")]
+
+
 def _legacy_persistent_thumb_cache_paths_for_file(
     path: str,
     current_dir: str | None,
@@ -1690,21 +1669,7 @@ def _legacy_persistent_thumb_cache_paths_for_file(
 ) -> list[str]:
     if not current_dir or not path:
         return []
-    superpicky_dir = (
-        _find_cache_superpicky_dir_for_file(path, selected_dir)
-        if selected_dir
-        else _find_superpicky_dir(current_dir)
-    )
-    if not superpicky_dir:
-        return []
-    legacy_dir = os.path.join(superpicky_dir, "cache", f"thumb_cache_{int(size)}")
-    cache_root_dir = os.path.dirname(superpicky_dir)
-    paths = [
-        os.path.join(legacy_dir, _persistent_thumb_cache_filename_for_file(path, cache_root_dir or current_dir))
-    ]
-    digest = hashlib.sha1(_path_key(path).encode("utf-8")).hexdigest()
-    paths.append(os.path.join(legacy_dir, digest[:2], f"{digest}.jpg"))
-    return paths
+    return _PersistentThumbPaths.resolve(path, current_dir, selected_dir).legacy(size)
 
 
 def _legacy_persistent_thumb_cache_path_for_file(
@@ -1730,22 +1695,7 @@ def _persistent_thumb_cache_path_for_file(
     *,
     selected_dir: str | None = None,
 ) -> str:
-    if not path:
-        return ""
-    if selected_dir:
-        superpicky_dir = _find_cache_superpicky_dir_for_file(path, selected_dir)
-        cache_root_dir = os.path.dirname(superpicky_dir) if superpicky_dir else ""
-        cache_dir = (
-            os.path.join(superpicky_dir, "thumb_cache", _persistent_thumb_cache_dirname(size))
-            if superpicky_dir
-            else ""
-        )
-    else:
-        cache_dir = _persistent_thumb_cache_dir(current_dir, size)
-        cache_root_dir = _superpicky_cache_root_dir(current_dir)
-    if not cache_dir:
-        return ""
-    return os.path.join(cache_dir, _persistent_thumb_cache_filename_for_file(path, cache_root_dir or current_dir))
+    return _PersistentThumbPaths.resolve(path, current_dir, selected_dir).target(size)
 
 
 def _migrate_legacy_persistent_thumb_cache_path(target_path: str, legacy_path: str) -> str:
@@ -1768,7 +1718,7 @@ def _migrate_legacy_persistent_thumb_cache_path(target_path: str, legacy_path: s
 
 def _thumb_source_stamp(path: str, auxiliary_path: str = "") -> float:
     stamp = 0.0
-    for candidate in (path, auxiliary_path):
+    for candidate in dict.fromkeys((path, auxiliary_path)):
         if not candidate:
             continue
         try:
@@ -1827,25 +1777,19 @@ def _existing_persistent_thumb_cache_path_for_exact_size(
     *,
     selected_dir: str | None = None,
     existence_only: bool = False,
+    cache_paths: _PersistentThumbPaths | None = None,
 ) -> str:
-    cache_path = _persistent_thumb_cache_path_for_file(
-        path,
-        current_dir,
-        size,
-        selected_dir=selected_dir,
-    )
-    if not cache_path or not os.path.isfile(cache_path):
-        for legacy_path in _legacy_persistent_thumb_cache_paths_for_file(
-            path,
-            current_dir,
-            size,
-            selected_dir=selected_dir,
-        ):
-            if legacy_path and os.path.isfile(legacy_path):
+    cache_paths = cache_paths or _PersistentThumbPaths.resolve(path, current_dir, selected_dir)
+    cache_path = cache_paths.target(size)
+    if not cache_path:
+        return ""
+    if not os.path.isfile(cache_path):
+        for legacy_path in cache_paths.legacy(size):
+            if os.path.isfile(legacy_path):
                 cache_path = _migrate_legacy_persistent_thumb_cache_path(cache_path, legacy_path)
                 if cache_path and os.path.isfile(cache_path):
                     break
-        if not cache_path or not os.path.isfile(cache_path):
+        else:
             return ""
     # Viewer 的目录重访只检查文件存在；内容损坏或源图变更由显式刷新修复。
     if existence_only:
@@ -1874,6 +1818,9 @@ def _existing_persistent_thumb_cache_path_for_file(
     selected_dir: str | None = None,
     existence_only: bool = False,
 ) -> str:
+    cache_paths = _PersistentThumbPaths.resolve(path, current_dir, selected_dir)
+    if not cache_paths.scope:
+        return ""
     for size in _preferred_persistent_thumb_sizes_for_request(
         requested_size,
         candidate_sizes=candidate_sizes,
@@ -1885,6 +1832,7 @@ def _existing_persistent_thumb_cache_path_for_file(
             source_stamp=source_stamp,
             selected_dir=selected_dir,
             existence_only=existence_only,
+            cache_paths=cache_paths,
         )
         if cache_path:
             return cache_path
@@ -1904,6 +1852,7 @@ def _write_persistent_thumb_cache_image(
         if not qimg.save(tmp_path, "JPEG", 85):
             return False
         os.replace(tmp_path, target_path)
+        tmp_path = ""
         if source_stamp and source_stamp > 0:
             try:
                 os.utime(target_path, (source_stamp, source_stamp))
@@ -1911,18 +1860,13 @@ def _write_persistent_thumb_cache_image(
                 pass
         return True
     except Exception:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except Exception:
-            pass
         return False
     finally:
-        try:
-            if os.path.exists(tmp_path):
+        if tmp_path:
+            try:
                 os.remove(tmp_path)
-        except Exception:
-            pass
+            except OSError:
+                pass
 
 
 def _report_row_candidate_paths(row: dict, report_root: str) -> list[str]:
@@ -2318,40 +2262,51 @@ def _read_thumb_from_disk_cache(
         return None
 
 
-def _schedule_thumb_disk_cache_write(cache_path: str, qimg: "QImage") -> None:
-    """Schedule async write of QImage to cache_path (JPEG). Pass a copy if caller keeps using qimg."""
-    img_copy = qimg.copy()
-
-    def write():
-        try:
-            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-            if not img_copy.isNull():
-                img_copy.save(cache_path, "JPEG", 85)
-        except Exception:
-            pass
-
-    try:
-        _get_thumb_disk_writer().submit(write)
-    except Exception:
-        pass
-
-
-# Single-thread executor for disk thumbnail writes (lazy init)
+# 只限制视口的临时哈希缓存，持久多档生成和手动刷新不经过此队列。
 _THUMB_DISK_WRITER_LOCK = threading.Lock()
 _THUMB_DISK_WRITER: _futures.ThreadPoolExecutor | None = None
+_THUMB_DISK_WRITES: set[str] = set()
+_THUMB_DISK_WRITE_BYTES = 0
+_THUMB_DISK_WRITE_MAX_BYTES = 64 * 1024 * 1024
+_THUMB_DISK_WRITE_MAX_ITEMS = 128
+
+
+def _schedule_thumb_disk_cache_write(cache_path: str, qimg: "QImage") -> None:
+    """慢盘下合并同一路径，满额只跳过临时写入，避免阻塞解码或无限积压大图。"""
+    global _THUMB_DISK_WRITER, _THUMB_DISK_WRITE_BYTES
+    size = _qimage_num_bytes(qimg)
+    if not cache_path or not size:
+        return
+    key = _path_key(cache_path)
+
+    def write(image):
+        global _THUMB_DISK_WRITE_BYTES
+        try:
+            _write_persistent_thumb_cache_image(cache_path, image)
+        finally:
+            with _THUMB_DISK_WRITER_LOCK:
+                _THUMB_DISK_WRITES.discard(key)
+                _THUMB_DISK_WRITE_BYTES -= size
+
+    with _THUMB_DISK_WRITER_LOCK:
+        if (key in _THUMB_DISK_WRITES or len(_THUMB_DISK_WRITES) >= _THUMB_DISK_WRITE_MAX_ITEMS
+                or _THUMB_DISK_WRITE_BYTES + size > _THUMB_DISK_WRITE_MAX_BYTES):
+            return
+        if _THUMB_DISK_WRITER is None:
+            _THUMB_DISK_WRITER = _futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="thumb_disk")
+        _THUMB_DISK_WRITES.add(key)
+        _THUMB_DISK_WRITE_BYTES += size
+        try:
+            # 解码结果已持有像素，使用 Qt 写时复制，保存时在同目录原子替换。
+            _THUMB_DISK_WRITER.submit(write, QImage(qimg))
+        except Exception:
+            _THUMB_DISK_WRITES.discard(key)
+            _THUMB_DISK_WRITE_BYTES -= size
 
 
 def _rgb_bytes_to_qimage(data: bytes, w: int, h: int) -> QImage:
     """将 thumb_stream 返回的 RGB 字节转为 QImage（主线程或 worker 线程均可）。"""
     return QImage(data, w, h, w * 3, _QImageRGB888).copy()
-
-
-def _get_thumb_disk_writer() -> _futures.ThreadPoolExecutor:
-    global _THUMB_DISK_WRITER
-    with _THUMB_DISK_WRITER_LOCK:
-        if _THUMB_DISK_WRITER is None:
-            _THUMB_DISK_WRITER = _futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="thumb_disk")
-        return _THUMB_DISK_WRITER
 
 
 def _shutdown_thumb_disk_writer(wait: bool = True) -> None:
@@ -2596,28 +2551,33 @@ def _get_raw_thumbnail(path: str) -> bytes | None:
     return None
 
 
-def _load_thumbnail_image(path: str, size: int, selected_dir: str | None = None, *, cancelled=lambda: False) -> "QImage | None":
+def _load_thumbnail_image(path: str, size: int, selected_dir: str | None = None, *,
+                          cancelled=lambda: False, write_cache: bool = True,
+                          mtime: float | None = None) -> "QImage | None":
     """
     线程安全的缩略图生成，返回 QImage（不使用 QPixmap）。
     先查磁盘缓存；未命中则调用 thumb_stream.load_thumbnail_rgb 解码，再异步写入磁盘缓存。
     """
     try:
-        mtime = 0.0
-        try:
-            mtime = os.path.getmtime(path)
-        except Exception:
-            pass
+        if mtime is None:
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0.0
         disk_cached = _read_thumb_from_disk_cache(path, mtime, size, selected_dir)
         if disk_cached is not None and not disk_cached.isNull():
             return disk_cached
+        if cancelled():
+            return None
         from app_common.video import is_video, video_thumbnail_rgb
         result = video_thumbnail_rgb(path, size, cancelled=cancelled) if is_video(path) else thumb_stream.load_thumbnail_rgb(path, size)
-        if result is None:
+        if result is None or cancelled():
             return None
         data, w, h = result
         out = _rgb_bytes_to_qimage(data, w, h)
-        cache_path = _thumb_disk_cache_path(path, mtime, size, selected_dir)
-        _schedule_thumb_disk_cache_write(cache_path, out)
+        if write_cache:
+            cache_path = _thumb_disk_cache_path(path, mtime, size, selected_dir)
+            _schedule_thumb_disk_cache_write(cache_path, out)
         return out
     except Exception:
         return None

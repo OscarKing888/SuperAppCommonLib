@@ -212,7 +212,8 @@ def test_metadata_loader_lets_file_or_sidecar_metadata_override_report(monkeypat
         "lens_model": "Report Lens",
     }
 
-    def fake_read_batch(paths, tags=None, use_cache=True):
+    def fake_read_batch(paths, tags=None, use_cache=True, *, include_sidecars=True):
+        assert not include_sidecars
         return {
             path: {
                 "XMP-superpicky:burst_id": 99,
@@ -235,6 +236,23 @@ def test_metadata_loader_lets_file_or_sidecar_metadata_override_report(monkeypat
     assert meta["burst_id"] == 99
     assert meta["iso"] == "1600"
     assert meta["lens_model"] == "Sidecar Lens"
+
+
+def test_report_fills_missing_camera_fields_without_shadowing_file_aliases(tmp_path, monkeypatch):
+    path = str(tmp_path / "林鸟.HIF")
+    row = {"iso": 800, "camera_model": "报告机身", "lens_model": "报告镜头",
+           "shutter_speed": "0.002", "focal_length": 400, "date_time_original": "2025:01:01 00:00:00"}
+    source = {"SourceFile": path, "ExifIFD:ISO": 1250, "IFD0:Model": "原图机身",
+              "EXIF:ExposureTime": "0.0005", "FocalLength": 600,
+              "ExifIFD:DateTimeOriginal": "2026:02:16 16:23:00"}
+    monkeypatch.setattr(_workers, "read_batch_metadata", lambda *a, **kw: {path: source})
+    loader = MetadataLoader([path], object(), report_rows_by_path={path: row})
+    record = loader._read_metadata_batch([path])[path]
+    meta = loader._parse_rec(record)
+    assert record["report.iso"] == 800 and record["ExifIFD:ISO"] == 1250
+    assert meta["iso"] == "1250" and meta["camera_model"] == "原图机身"
+    assert meta["lens_model"] == "报告镜头" and meta["shutter"] == "1/2000s"
+    assert meta["focal_length"] == "600mm" and meta["date_time_original"] == "2026/02/16 16:23"
 
 
 def test_thumbnail_model_keeps_display_role_filename_and_exposes_burst_role() -> None:
@@ -615,7 +633,8 @@ def test_metadata_loader_reads_chunks_with_configured_worker_pool(monkeypatch) -
     thread_names: set[str] = set()
     emitted_paths: list[str] = []
 
-    def fake_read_batch(batch_paths, tags=None, use_cache=True):
+    def fake_read_batch(batch_paths, tags=None, use_cache=True, *, include_sidecars=True):
+        assert not include_sidecars
         thread_names.add(threading.current_thread().name)
         first = os.path.normpath(batch_paths[0])
         if first.endswith("0.jpg"):

@@ -74,6 +74,7 @@ class FileListPanel(QWidget):
     file_fast_preview_pixmap_requested = pyqtSignal(str, object, int)
     files_loaded = pyqtSignal(object)
     focus_cache_batch_ready = pyqtSignal(object)
+    _persistent_plan_ready = pyqtSignal(object)
     _MODE_LIST  = 0
     _MODE_THUMB = 1
     _WHEEL_SCROLL_ROWS = 3
@@ -197,6 +198,9 @@ class FileListPanel(QWidget):
         self._key_navigation_playback_advancing: bool = False
         self._combo_key_navigation_fps: QComboBox | None = None
         self._persistent_thumb_cache_worker: PersistentThumbCacheWorker | None = None
+        self._persistent_plan_request = None
+        self._persistent_plan_ready.connect(self._on_persistent_plan_ready)
+        self._persistent_thumb_cache_tasks: list[PersistentThumbCacheTask] = []
         self._persistent_thumb_cache_timer: QTimer | None = None
         self._persistent_thumb_cache_pending_paths: list[str] = []
         self._persistent_thumb_cache_base_dir: str = ""
@@ -1602,6 +1606,9 @@ class FileListPanel(QWidget):
         _log.info("[load_directory] _stop_all_loaders")
         stop_t0 = perf_counter()
         self._stop_all_loaders()
+        if self.use_unified_worker_pool:
+            # 新目录有可能为空、没有缓存目录，或用户拒绝创建。不要等到新任务到达才撤销旧任务。
+            self._stop_persistent_thumb_cache_worker(keep_manual=True)
         self._probe_log("load_directory.stop_loaders", elapsed_ms=elapsed_ms(stop_t0))
         _log.info("[load_directory] _stop_directory_scan_worker")
         self._stop_directory_scan_worker()
@@ -5384,9 +5391,13 @@ class FileListPanel(QWidget):
             # Promote newly-visible items to the front of the queue so they
             # are processed before any pending prefetch.
             self._thumb_profile_add("loader_reprioritize", 1)
-            loader.promote(missing_visible)
-            loader.enqueue(prefetch_paths, priority=ThumbnailLoader.PRIORITY_PREFETCH)
-            loader.set_desired_paths(missing_visible, prefetch_paths)
+            if self.use_unified_worker_pool:
+                # 在一次加锁内替换等待队列，滚动再快也只保留当前视口和预取范围。
+                loader.replace_pending(missing_visible, prefetch_paths)
+            else:
+                loader.promote(missing_visible)
+                loader.enqueue(prefetch_paths, priority=ThumbnailLoader.PRIORITY_PREFETCH)
+                loader.set_desired_paths(missing_visible, prefetch_paths)
         else:
             # ── No loader running: start fresh ───────────────────────────────
             if missing_visible or prefetch_paths:
@@ -5899,7 +5910,7 @@ class FileListPanel(QWidget):
         timer = self._persistent_thumb_cache_timer
         if timer is not None and timer.isActive():
             return True
-        return bool(self._persistent_thumb_cache_pending_paths)
+        return bool(self._persistent_thumb_cache_pending_paths or self._persistent_plan_request)
 
     def _sync_shared_pool_budget(self):
         pool = self.__dict__.get('_browser_work_pool')
@@ -6232,6 +6243,10 @@ class FileListPanel(QWidget):
             self._own_pool_loader(loader)
             loader.start()
 
+        # 共享池内可见任务已经优先于预取和持久生成。单帧未命中不能替换整目录任务，
+        # 也不要在长按期间逐帧探测缓存目录或重排整份待生成列表。
+        if self.use_unified_worker_pool:
+            return
         persistent_worker = self._persistent_thumb_cache_worker
         if persistent_worker is not None and persistent_worker.isRunning():
             persistent_worker.enqueue_paths(
@@ -6436,8 +6451,13 @@ class FileListPanel(QWidget):
         missing_paths: list[str] = []
         scope_dirs: list[str] = []
         seen_scopes: set[str] = set()
+        # 同一批中同目录的照片共用一次向上查找。用户创建目录后会重新调用本方法。
+        scopes = {}
         for path in ThumbnailLoader._normalize_unique_paths(paths or []):
-            superpicky_dir = _find_cache_superpicky_dir_for_file(path, selected_dir)
+            directory = os.path.dirname(path)
+            if directory not in scopes:
+                scopes[directory] = _find_cache_superpicky_dir_for_file(path, selected_dir)
+            superpicky_dir = scopes[directory]
             if superpicky_dir:
                 scoped_paths.append(path)
                 key = _path_key(superpicky_dir)
@@ -6447,6 +6467,60 @@ class FileListPanel(QWidget):
             else:
                 missing_paths.append(path)
         return scoped_paths, missing_paths, scope_dirs
+
+    def _cancel_persistent_plan(self):
+        request = self._persistent_plan_request
+        self._persistent_plan_request = None
+        if request is not None:
+            action, future, _ = request
+            action.cancel_event.set()
+            self._browser_work_pool.cancel(future)
+
+    def _submit_persistent_plan(self, paths, *, prompt=True):
+        self._cancel_persistent_plan()
+        if self._persistent_thumb_cache_timer is not None:
+            self._persistent_thumb_cache_timer.stop()
+        self._persistent_thumb_cache_tasks = []
+        self._persistent_thumb_cache_pending_paths = []
+        if not paths or not self._current_dir:
+            self._stop_persistent_thumb_cache_worker(keep_manual=True)
+            return
+        action = PersistentThumbnailPlanAction(
+            paths, self._current_dir, report_cache=self._report_full_cache or self._report_cache or {},
+            sizes=_effective_persistent_thumb_cache_sizes(self._thumb_size),
+            fast_cache_check=self.fast_thumbnail_cache_check,
+        )
+        pool = self._get_browser_work_pool()
+        future = pool.submit_action(action, kind=WorkKind.THUMBNAIL, priority=PERSISTENT)
+        self._persistent_plan_request = action, future, prompt
+        future.add_done_callback(self._persistent_plan_ready.emit)
+
+    def _on_persistent_plan_ready(self, future):
+        request = self._persistent_plan_request
+        if self._background_shutdown_requested or request is None or request[1] is not future:
+            return
+        action, _, prompt = request
+        try:
+            plan = future.result()
+        except Exception:
+            self._persistent_plan_request = None
+            if not future.cancelled():
+                _log.exception("[thumbnail.plan] preparation failed dir=%r", action.current_dir)
+            self._sync_shared_pool_budget()
+            return
+        if plan.missing_count and prompt:
+            created = self._prompt_create_superpicky_cache_scope(plan.missing_count)
+            # 对话框的嵌套事件循环可能已经切换了目录或关闭了窗口。
+            if request is not self._persistent_plan_request or self._background_shutdown_requested:
+                return
+            if created:
+                self._submit_persistent_plan(action.paths, prompt=False)
+                return
+        self._persistent_plan_request = None
+        tasks = [task for task in plan.tasks if task.key[0] not in self._trashed_metadata_paths]
+        self._persistent_thumb_cache_tasks = tasks
+        self._queue_persistent_thumb_cache_build([task.source_path for task in tasks], plan.scope_dirs)
+        self._sync_shared_pool_budget()
 
     def _schedule_persistent_thumb_cache_build(self, paths: list[str] | None) -> None:
         if self._background_shutdown_requested:
@@ -6464,6 +6538,9 @@ class FileListPanel(QWidget):
         if not self._file_writes_allowed("生成预览缩略图"):
             self._stop_persistent_thumb_cache_worker()
             return
+        if self.use_unified_worker_pool:
+            self._submit_persistent_plan(paths)
+            return
         pending_paths = ThumbnailLoader._normalize_unique_paths(paths or [])
         scoped_paths, missing_paths, scope_dirs = self._filter_paths_with_cache_scope(pending_paths)
         if missing_paths and self._prompt_create_superpicky_cache_scope(len(missing_paths)):
@@ -6475,7 +6552,9 @@ class FileListPanel(QWidget):
                 len(missing_paths),
                 len(scoped_paths),
             )
-        pending_paths = scoped_paths
+        self._queue_persistent_thumb_cache_build(scoped_paths, scope_dirs)
+
+    def _queue_persistent_thumb_cache_build(self, pending_paths, scope_dirs):
         self._persistent_thumb_cache_focus_priority -= 1
         self._persistent_thumb_cache_pending_paths = pending_paths
         self._persistent_thumb_cache_base_dir = os.path.normpath(self._current_dir) if self._current_dir else ""
@@ -6489,6 +6568,7 @@ class FileListPanel(QWidget):
         self._persistent_thumb_cache_current_path = ""
         self._persistent_thumb_cache_status_text = "正在准备生成缩略图..."
         if not pending_paths or not self._persistent_thumb_cache_base_dir:
+            self._persistent_thumb_cache_tasks = []
             if pending_paths:
                 _log.info(
                     "[_schedule_persistent_thumb_cache_build] skip persistent cache: no existing .superpicky root current_dir=%r report_root=%r",
@@ -6510,6 +6590,7 @@ class FileListPanel(QWidget):
                 self._persistent_thumb_cache_base_dir,
             )
             self._persistent_thumb_cache_pending_paths = []
+            self._persistent_thumb_cache_tasks = []
             self._persistent_thumb_cache_status_text = ""
             self._persistent_thumb_cache_scope_dirs = []
             self._persistent_thumb_cache_total = 0
@@ -6529,6 +6610,13 @@ class FileListPanel(QWidget):
             return
         if not self._persistent_thumb_cache_pending_paths or not self._persistent_thumb_cache_base_dir:
             self._update_persistent_thumb_progress_widget()
+            return
+        if self.use_unified_worker_pool:
+            worker = self._ensure_persistent_thumb_worker()
+            self._persistent_thumb_cache_status_text = "生成预览缩略图"
+            tasks, self._persistent_thumb_cache_tasks = self._persistent_thumb_cache_tasks, []
+            self._persistent_thumb_cache_pending_paths = []
+            worker.enqueue_tasks(tasks, priority=self._persistent_thumb_cache_pending_priority, replace_focus=True)
             return
         existing_worker = self._persistent_thumb_cache_worker
         if existing_worker is not None and existing_worker.isRunning():
@@ -6595,6 +6683,14 @@ class FileListPanel(QWidget):
         if not paths:
             return
         sources = {path: self._resolve_source_path_for_action(path) or path for path in paths}
+        worker = self._ensure_persistent_thumb_worker()
+        worker.enqueue_paths(
+            paths, self._current_dir, report_cache=self._report_full_cache or self._report_cache or {},
+            sizes=_effective_persistent_thumb_cache_sizes(self._thumb_size), priority=-2,
+            force_refresh=True, source_paths=sources,
+        )
+
+    def _ensure_persistent_thumb_worker(self):
         worker = self._persistent_thumb_cache_worker
         if worker is None:
             worker = PersistentThumbCacheWorker(
@@ -6607,11 +6703,7 @@ class FileListPanel(QWidget):
             self._persistent_thumb_cache_worker = worker
             self._own_pool_loader(worker)
             worker.start()
-        worker.enqueue_paths(
-            paths, self._current_dir, report_cache=self._report_full_cache or self._report_cache or {},
-            sizes=_effective_persistent_thumb_cache_sizes(self._thumb_size), priority=-2,
-            force_refresh=True, source_paths=sources,
-        )
+        return worker
 
     def _on_thumbnail_refreshed(self, path: str, success: bool) -> None:
         if self._background_shutdown_requested or self.sender() is not self._persistent_thumb_cache_worker:
@@ -6636,11 +6728,15 @@ class FileListPanel(QWidget):
         if self._view_mode == self._MODE_THUMB:
             self._schedule_visible_thumbnail_update()
 
-    def _stop_persistent_thumb_cache_worker(self) -> None:
+    def _stop_persistent_thumb_cache_worker(self, *, keep_manual=False) -> None:
+        self._cancel_persistent_plan()
+        self._persistent_thumb_cache_tasks = []
         if self._persistent_thumb_cache_timer is not None and self._persistent_thumb_cache_timer.isActive():
             self._persistent_thumb_cache_timer.stop()
         worker = self._persistent_thumb_cache_worker
-        if worker is not None:
+        if worker is not None and keep_manual:
+            worker.enqueue_tasks([], priority=0, replace_focus=True)
+        elif worker is not None:
             try:
                 worker.progress_updated.disconnect(self._on_persistent_thumb_cache_progress)
             except Exception:
@@ -6677,6 +6773,11 @@ class FileListPanel(QWidget):
         sender = self.sender()
         if sender is not None and sender is not self._persistent_thumb_cache_worker:
             return
+        if self.use_unified_worker_pool and sender is not None:
+            if self._persistent_thumb_cache_pending_paths:
+                return
+            # 同一个协调器服务多轮目录，Qt 队列中迟到的旧进度必须以当前任务为准。
+            done, total, generated, skipped, failed, current_path = sender.focus_snapshot()
         self._persistent_thumb_cache_status_text = "生成预览缩略图"
         self._persistent_thumb_cache_done = max(0, int(done))
         self._persistent_thumb_cache_total = max(0, int(total))
@@ -6760,6 +6861,7 @@ class FileListPanel(QWidget):
         if self._background_shutdown_requested:
             return
         self._background_shutdown_requested = True
+        self._cancel_persistent_plan()
         watch = getattr(self, "_metadata_store_watch", None)
         if watch is not None:
             watch.request_shutdown()
@@ -8496,6 +8598,8 @@ class FileListPanel(QWidget):
                                               if _path_key(p) not in removed}
         self._persistent_thumb_cache_pending_paths = [
             p for p in self._persistent_thumb_cache_pending_paths if _path_key(p) not in removed]
+        self._persistent_thumb_cache_tasks = [
+            task for task in self._persistent_thumb_cache_tasks if task.key[0] not in removed]
 
     def _remove_trashed_paths_from_view(self, paths: list[str]) -> None:
         """Remove rows in place; keep surviving metadata, pixmaps and background reads."""

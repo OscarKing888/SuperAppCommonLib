@@ -15,22 +15,14 @@ from app_common.file_browser._browser_core import *
 from app_common.perf_probe import elapsed_ms, perf_counter, perf_log, perf_probes_enabled
 from app_common.raw_focus_metadata import is_raw_image_path, read_raw_embedded_focus_metadata
 from app_common.exif_io.writer import _batch_read_xmp_sidecar
-from app_common.exif_io.fast_reader import fast_read_browser_metadata
+from app_common.exif_io.fast_reader import FAST_READER_EXTENSIONS, fast_read_browser_metadata
 from app_common.exif_io import meta_disk_cache, metadata_sqlite
-from app_common.exif_io.xmp_sidecar import XmpDirectoryIndex
+from app_common.exif_io.xmp_sidecar import XmpDirectoryIndex, XmpReadBatch
 from app_common.image_formats import HEIF_EXTENSIONS
 
 
 _RAW_FOCUS_CHECKED_KEY = "_superviewer_raw_focus_checked"
-_REPORT_FAST_PATH_CAPTURE_COLUMNS = (
-    "iso",
-    "shutter_speed",
-    "aperture",
-    "focal_length",
-    "camera_model",
-    "lens_model",
-    "date_time_original",
-)
+_REPORT_FAST_PATH_CAPTURE_COLUMNS = tuple(_CAPTURE_FIELD_KEYS)
 _REPORT_FAST_PATH_BROWSER_COLUMNS = (
     "adj_sharpness",
     "adj_topiq",
@@ -652,10 +644,8 @@ class MetadataLoader(QThread):
                         MetadataReadAction(self._read_parse_chunk, chunk, cancelled=self._stopped),
                         kind=WorkKind.METADATA, priority=METADATA)
                     pending[future] = len(chunk)
-                done = [future for future in pending if future.done()]
-                if not done:
-                    _futures.wait(pending, timeout=0.05, return_when=_futures.FIRST_COMPLETED)
-                    continue
+                # 队列撤销也会通知 Future，单批结束即可补投，无需轮询全部线程。
+                done, _ = _futures.wait(pending, return_when=_futures.FIRST_COMPLETED)
                 for future in done:
                     count = pending.pop(future)
                     if future.cancelled() or self._stopped():
@@ -674,8 +664,7 @@ class MetadataLoader(QThread):
             for future in pending:
                 self._work_pool.cancel(future)
             # QThread 的 finished 必须晚于本任务所有 pool 回调结束。
-            while any(not future.done() for future in pending):
-                _futures.wait([f for f in pending if not f.done()], timeout=0.05)
+            _futures.wait(pending)
             self._work_pool.end_producer(WorkKind.METADATA, producer)
             _log.info('[metadata.pool] finished processed=%s/%s elapsed_ms=%.1f pool=%s',
                       processed, len(self._paths), elapsed_ms(started), self._work_pool.snapshot())
@@ -785,15 +774,22 @@ class MetadataLoader(QThread):
             if self._stopped():
                 return
             paths = self._paths[start:start + 256]
-            cached = self._memory_cache.peek_many(paths)
             # SQLite snapshots include committed edits even before XMP sync.
             try:
                 saved = store.read_many(paths, profile="browser")
             except Exception as exc:
                 _log.warning("[metadata.snapshot] SQLite read failed: %s", exc)
                 saved = {}
+            if self._stopped():
+                return
+            # 完整快照应替换会话中的旧值，避免已移除的标题等字段在首屏短暂重现。
+            # 只有缺失项和待同步的局部补丁需要复制旧记录。
+            fallback = [path for path in paths
+                        if (row := saved.get(os.path.normpath(path))) is None
+                        or row.get("_metadata_complete") is False]
+            cached = self._memory_cache.peek_many(fallback) if fallback else {}
             for path, record in saved.items():
-                cached[path] = {**cached.get(path, {}), **record}
+                cached[path] = _merge_browser_metadata(cached.get(path), record)
             parsed = {}
             for path, record in cached.items():
                 meta = self._parse_rec(record)
@@ -811,6 +807,8 @@ class MetadataLoader(QThread):
             return {}, {}, 0
         chunk_t0 = perf_counter()
         batch = self._read_metadata_batch(chunk)
+        if self._stopped():
+            return {}, {}, 0
         read_ms = elapsed_ms(chunk_t0)
         focus_t0 = perf_counter()
         focus_batch = self._build_focus_cache_batch(chunk) if self._should_prefetch_focus_cache() else {}
@@ -879,63 +877,74 @@ class MetadataLoader(QThread):
         from app_common.exif_io.metadata_store import get_store
         store = get_store()
         started = perf_counter()
+        sample = XmpReadBatch()
         signatures = metadata_signatures(paths, self._metadata_tags, self._report_rows_by_path,
-                                         directory_index=self._sidecar_index)
+                                         directory_index=self._sidecar_index, sample=sample)
+        if self._stopped():
+            return {}
+        disk = self._sqlite_cache
+        revision = disk.revision()
+        memory_hits, missing, generations = [], [], {}
+        for path in paths:
+            norm = os.path.normpath(path)
+            found, generations[norm] = cache.touch(path, signatures.get(norm), drop_stale=True)
+            (memory_hits if found else missing).append(norm)
+        hits = len(memory_hits)
+        disk_hits = disk.get_many(metadata_sqlite.BROWSER_NAMESPACE,
+                                  {p: signatures.get(p) for p in missing}) if missing else {}
+        if self._stopped():
+            return {}
+        for norm, record in disk_hits.items():
+            cache.store(norm, signatures[norm], record, generations[norm])
         try:
+            # 内存或重启后的兼容缓存整批命中时，直接核对持久快照和待同步编辑。
+            # 原始记录只更新 LRU，不再深复制、重读同一侧车或重复导入 SQL。
+            if paths and len(signatures) == len(paths) == hits + len(disk_hits):
+                saved = store.read_many(signatures, profile="browser", signatures=signatures)
+                if saved.keys() == signatures.keys():
+                    self._log_cache_stats(len(paths), hits, len(disk_hits), 0, started)
+                    return saved
             expected_revisions = store.revisions(paths, signatures=signatures)
         except Exception as exc:
             _log.warning("[metadata.snapshot] SQLite revision read failed: %s", exc)
             store, expected_revisions = None, None
-        disk = self._sqlite_cache
-        revision = disk.revision()
-        result, missing, generations = {}, [], {}
-        for path in paths:
-            norm = os.path.normpath(path)
-            record, generations[norm] = cache.lookup(path, signatures.get(norm))
+        result = dict(disk_hits)
+        missing = [p for p in missing if p not in disk_hits]
+        for norm in memory_hits:
+            record, generations[norm] = cache.lookup(norm, signatures[norm])
             if record is None:
-                missing.append(path)
+                missing.append(norm)  # 同时有其他 worker 淘汰了该条目。
             else:
                 result[norm] = record
-        hits = len(result)
-        disk_hits = disk.get_many(metadata_sqlite.BROWSER_NAMESPACE,
-                                  {os.path.normpath(p): signatures.get(os.path.normpath(p)) for p in missing})
-        for norm, record in disk_hits.items():
-            cache.store(norm, signatures[norm], record, generations[norm])
-        result.update(disk_hits)
-        persistable = dict(result)
-        validated_cache_paths = list(result)
-        missing = [p for p in missing if os.path.normpath(p) not in disk_hits]
+        failed = set()
+        fresh = {}
         if missing and not self._stopped():
-            failed = set()
-            sidecar_paths = {norm for norm, signature in signatures.items() if signature[1] is not None}
-            fresh = self._read_metadata_batch_uncached(
-                missing, failed_paths=failed, sidecar_paths=sidecar_paths,
-            )
-            # 读取期间发生写入/删除时，不把旧结果绑定到新指纹。
-            after = metadata_signatures(missing, self._metadata_tags, self._report_rows_by_path,
-                                        directory_index=self._sidecar_index)
-            pending = {}
-            for norm, record in fresh.items():
-                if (not self._stopped() and norm not in failed and signatures.get(norm) is not None
-                        and after.get(norm) == signatures[norm]):
-                    cache.store(norm, signatures[norm], record, generations[norm])
-                    if cache.generation_is_current(generations[norm]):
-                        sidecar = signatures[norm][1]
-                        pending[norm] = (signatures[norm], record, sidecar[0] if sidecar else None)
-                        persistable[norm] = record
-            if not self._stopped():
-                disk.put_many(metadata_sqlite.BROWSER_NAMESPACE, pending, revision)
+            fresh = self._read_metadata_batch_uncached(missing, failed_paths=failed, sample=sample)
             result.update(fresh)
-        stats = cache.stats()
-        _log.info("[metadata.memory] paths=%s hits=%s sqlite_hits=%s misses=%s entries=%s bytes=%s elapsed_ms=%.1f",
-                  len(paths), hits, len(disk_hits), len(missing), stats["entries"], stats["bytes"], elapsed_ms(started))
+        if self._stopped():
+            return {}
+        # 混合命中的批次只复核一次，避免分别为命中和未命中的同 stem 照片重读侧车。
+        after = metadata_signatures(result, self._metadata_tags, self._report_rows_by_path,
+                                    directory_index=self._sidecar_index)
+        pending, persistable = {}, {}
+        for norm, record in result.items():
+            if self._stopped():
+                return {}
+            signature = signatures.get(norm)
+            if (norm in failed or signature is None or after.get(norm) != signature
+                    or not cache.generation_is_current(generations[norm])):
+                continue
+            if norm in fresh:
+                cache.store(norm, signature, record, generations[norm])
+                if not cache.generation_is_current(generations[norm]):
+                    continue
+                sidecar = signature[1]
+                pending[norm] = (signature, record, sidecar[0] if sidecar else None)
+            persistable[norm] = record
+        if pending and not self._stopped():
+            disk.put_many(metadata_sqlite.BROWSER_NAMESPACE, pending, revision)
         if store is not None and not self._stopped() and result:
             try:
-                if validated_cache_paths:
-                    after_hits = metadata_signatures(validated_cache_paths, self._metadata_tags,
-                                                     self._report_rows_by_path, directory_index=self._sidecar_index)
-                    persistable = {path: record for path, record in persistable.items()
-                                   if path not in validated_cache_paths or after_hits.get(path) == signatures.get(path)}
                 if persistable:
                     store.remember_many(persistable, profile="browser", signatures=signatures,
                                         expected_revisions=expected_revisions).result()
@@ -944,10 +953,19 @@ class MetadataLoader(QThread):
                 result.update(store.read_many(paths, profile="browser"))
             except Exception as exc:
                 _log.warning("[metadata.snapshot] SQLite cache update failed: %s", exc)
+        # 旧快照可暂时展示并保留已提交编辑，但不能把失败或读中变化误报成一次成功的完整读取。
+        for norm in result.keys() - persistable.keys():
+            result[norm] = dict(result[norm], _metadata_complete=False)
+        self._log_cache_stats(len(paths), hits, len(disk_hits), len(missing), started)
         return result
 
+    def _log_cache_stats(self, total, hits, sqlite_hits, misses, started):
+        stats = self._memory_cache.stats()
+        _log.info("[metadata.memory] paths=%s hits=%s sqlite_hits=%s misses=%s entries=%s bytes=%s elapsed_ms=%.1f",
+                  total, hits, sqlite_hits, misses, stats["entries"], stats["bytes"], elapsed_ms(started))
+
     def _read_metadata_batch_uncached(self, paths: list[str], *, failed_paths=None,
-                                      sidecar_paths=()) -> dict[str, dict]:
+                                      sample: XmpReadBatch | None = None) -> dict[str, dict]:
         failed_paths = set() if failed_paths is None else failed_paths
         batch_t0 = perf_counter()
         norm_paths = [os.path.normpath(p) for p in paths]
@@ -958,18 +976,19 @@ class MetadataLoader(QThread):
         sidecar_batch: dict[str, dict] = {}
         sidecar_t0 = perf_counter()
         try:
-            sidecar_batch = _batch_read_xmp_sidecar(paths, directory_index=self._sidecar_index)
-            for norm_path, flat in sidecar_batch.items():
-                if norm_path in result and flat:
-                    result[norm_path].update(flat)
+            sidecar_batch = _batch_read_xmp_sidecar(paths, directory_index=self._sidecar_index, sample=sample)
         except Exception as exc:
             _log.warning("[MetadataLoader._read_metadata_batch] XMP sidecar read failed: %s", exc)
             failed_paths.update(norm_paths)
             sidecar_batch = {}
         # 底层对损坏/暂时不可读的 XML 返回空记录；保守地不缓存这种降级结果。
         # 合法但无任何字段的空侧车也会重试，不把一次读取故障当成永久空值。
-        failed_paths.update(norm for norm in sidecar_paths if len(sidecar_batch.get(norm, {})) <= 1)
+        if sample is not None:
+            failed_paths.update(norm for norm in norm_paths
+                                if norm in sample.sidecars and len(sidecar_batch.get(norm, {})) <= 1)
         sidecar_ms = elapsed_ms(sidecar_t0)
+        if self._stopped():
+            return {}
 
         report_fast_paths: list[str] = []
         xmp_fast_paths: list[str] = []
@@ -992,6 +1011,8 @@ class MetadataLoader(QThread):
         # exiftool 时补读 RAW 内嵌焦点，避免每张 RAW 被 exifread 重复扫描。
         raw_focus_t0 = perf_counter()
         raw_focus_batch = self._read_raw_embedded_focus_batch(report_fast_paths) if report_fast_paths else {}
+        if self._stopped():
+            return {}
         raw_focus_ms = elapsed_ms(raw_focus_t0)
         for norm_path, focus_meta in raw_focus_batch.items():
             if norm_path in result and focus_meta:
@@ -1002,7 +1023,13 @@ class MetadataLoader(QThread):
         disk_cache_t0 = perf_counter()
         cache_stats: dict[str, tuple[float, int]] = {}
         cache_db_by_norm: dict[str, str] = {}
+        db_by_directory = {}
         for path in exiftool_paths:
+            if self._stopped():
+                return {}
+            # 此库只写入快速读取器生成的记录，HIF、视频等不可能命中。
+            if os.path.splitext(path)[1].lower() not in FAST_READER_EXTENSIONS:
+                continue
             norm = os.path.normpath(path)
             try:
                 st = os.stat(path)
@@ -1010,7 +1037,10 @@ class MetadataLoader(QThread):
                 continue
             cache_stats[norm] = (st.st_mtime, st.st_size)
             try:
-                cache_db_by_norm[norm] = _meta_disk_cache_db_path_for_file(path, self._selected_dir)
+                directory = os.path.dirname(norm)
+                if directory not in db_by_directory:
+                    db_by_directory[directory] = _meta_disk_cache_db_path_for_file(path, self._selected_dir)
+                cache_db_by_norm[norm] = db_by_directory[directory]
             except Exception:
                 pass
         cache_hits: dict[str, dict] = {}
@@ -1048,6 +1078,8 @@ class MetadataLoader(QThread):
                 fast_records = {}
                 fallback_paths = to_read_paths
         fast_ms = elapsed_ms(fast_t0)
+        if self._stopped():
+            return {}
 
         # 把本批新读到的「文件派生」快速结果写回磁盘缓存（仅 fast 结果，绝不含 sidecar/report）。
         if fast_records and cache_stats:
@@ -1071,8 +1103,8 @@ class MetadataLoader(QThread):
                 raw_batch = read_batch_metadata(
                     fallback_paths,
                     tags=self._metadata_tags or None,
-                    # 会话缓存已核验指纹；不能再命中旧的仅按路径缓存。
-                    use_cache=self._memory_cache is None and not bool(self._metadata_tags),
+                    # 侧车已按目录索引读过。只取原图，避免重复扫描，也防止把侧车当成原图读取成功。
+                    use_cache=False, include_sidecars=False,
                 )
                 failed_paths.update(os.path.normpath(p) for p in fallback_paths
                                     if len(raw_batch.get(os.path.normpath(p), {})) <= 1
@@ -1094,13 +1126,24 @@ class MetadataLoader(QThread):
             if not isinstance(report_row, dict):
                 continue
             report_merge_count += 1
+            fallback = report_row
+            if norm_path in raw_batch or norm_path in fast_records or norm_path in cache_hits:
+                # 报告转换会同时生成 EXIF、裸键和 XMP-superpicky 别名。仅对缺失列转换，
+                # 否则即使保留了原图的 ExifIFD:ISO，列表也会优先取到报告投影的旧 iso。
+                source = result[norm_path]
+                supplied = {}
+                for column, keys in _CAPTURE_FIELD_KEYS.items():
+                    if _metadata_has_value(report_row.get(column)):
+                        value = _metadata_value_from_candidates(source, *keys)
+                        if _metadata_has_value(value):
+                            supplied[column] = value
+                if supplied:
+                    source.update(supplied)
+                    fallback = {key: value for key, value in report_row.items() if key not in supplied}
             try:
-                flat = report_row_to_exiftool_style(report_row, norm_path)
+                flat = report_row_to_exiftool_style(fallback, norm_path)
             except Exception:
                 flat = {"SourceFile": norm_path}
-            raw_flat = raw_batch.get(norm_path, {}) if isinstance(raw_batch, dict) else {}
-            if not raw_flat and isinstance(sidecar_batch, dict):
-                raw_flat = sidecar_batch.get(norm_path, {})
             for key, value in flat.items():
                 if value is None or (isinstance(value, str) and not value.strip()):
                     continue
@@ -1111,7 +1154,7 @@ class MetadataLoader(QThread):
                     result[norm_path].setdefault(key_text, value)
                     report_xmp_restore_count += 1
                 else:
-                    result[norm_path][key_text] = value
+                    result[norm_path].setdefault(key_text, value)
                     report_raw_key_restore_count += 1
             for key, value in report_row.items():
                 if value is None or (isinstance(value, str) and not value.strip()):
@@ -1122,13 +1165,18 @@ class MetadataLoader(QThread):
                 result[norm_path].setdefault(f"report.{key_text}", value)
                 if f"XMP-superpicky:{key_text}" not in result[norm_path]:
                     result[norm_path].setdefault(key_text, value)
-            for key, value in raw_flat.items():
-                key_text = str(key or "").strip()
-                if key_text.startswith("XMP") and value is not None and (not isinstance(value, str) or value.strip()):
-                    result[norm_path][key_text] = value
             focus_flat = raw_focus_batch.get(norm_path, {})
             if isinstance(focus_flat, dict) and focus_flat:
                 result[norm_path].update(focus_flat)
+        # 同一份侧车只合并一次。即使原图带内嵌 XMP、报告也有同名字段，仍以侧车为准。
+        for norm_path, sidecar in sidecar_batch.items():
+            if norm_path in result and sidecar:
+                result[norm_path].update(sidecar)
+                if sidecar.get("XMP-superpicky:metadata_cleared_fields"):
+                    from app_common.exif_io.metadata_store import apply_fields
+                    clears = {key: "" for key, value in sidecar.items()
+                              if key.startswith("XMP-") and value == ""}
+                    result[norm_path] = apply_fields(result[norm_path], clears)
         merge_ms = elapsed_ms(merge_t0)
         perf_log(
             _log,
@@ -1172,8 +1220,7 @@ class MetadataLoader(QThread):
                 result[norm]["_metadata_complete"] = False
         return result
 
-    @staticmethod
-    def _read_raw_embedded_focus_batch(paths: list[str]) -> dict[str, dict]:
+    def _read_raw_embedded_focus_batch(self, paths: list[str]) -> dict[str, dict]:
         probe_enabled = perf_probes_enabled()
         batch_t0 = perf_counter()
         result: dict[str, dict] = {}
@@ -1182,6 +1229,8 @@ class MetadataLoader(QThread):
         slowest_path = ""
         slowest_ms = 0.0
         for path in paths:
+            if self._stopped():
+                break
             if not is_raw_image_path(path):
                 continue
             raw_candidates += 1
@@ -1297,7 +1346,7 @@ class MetadataLoader(QThread):
 
     @classmethod
     def _parse_rec(cls, rec: dict) -> dict:
-        # 注释、标签、星级等支持 XMP sidecar（由 read_batch_metadata 合并），勿删以下键名。
+        # 注释、标签、星级等均来自已合并的侧车、文件和报告字段，保留各提供方的兼容键名。
         comment = _metadata_comment_from_meta(rec)
         tags = _metadata_tags_from_meta(rec)
         # 标题仍保留在 meta 里，供旧代码和缩略图兼容使用。

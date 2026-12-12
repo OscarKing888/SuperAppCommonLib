@@ -62,13 +62,21 @@ class BrowserWorkPool:
         self._completed = 0
         self._max_queue_ms = 0.0
         self._max_run_ms = 0.0
-        for index in range(self.max_workers):
-            worker = threading.Thread(target=self._run,
-                                      name=f'browser-worker-{index + 1}', daemon=True)
-            self._threads.append(worker)
-            worker.start()
+        try:
+            self._start_workers(self.max_workers)
+        except BaseException:
+            # 构造失败时调用方拿不到池对象，必须在这里回收已经启动的线程。
+            self.shutdown()
+            raise
         _log.info('[browser.pool] started total=%s metadata_reserved=%s thumbnails=%s analysis_limit=%s',
                   self.max_workers, self.metadata_workers, self.thumbnail_workers, self.analysis_workers)
+
+    def _start_workers(self, target):
+        for index in range(len(self._threads), target):
+            worker = threading.Thread(target=self._run,
+                                      name=f'browser-worker-{index + 1}', daemon=True)
+            worker.start()
+            self._threads.append(worker)
 
     def configure_analysis_workers(self, workers: int) -> int:
         """Apply a next-batch quota without replacing a live pool; return its actual limit.
@@ -92,11 +100,7 @@ class BrowserWorkPool:
                 return self.analysis_workers
             target = max(self.max_workers, requested + self.metadata_workers + 1)
             try:
-                for index in range(len(self._threads), target):
-                    worker = threading.Thread(target=self._run,
-                                              name=f'browser-worker-{index + 1}', daemon=True)
-                    worker.start()
-                    self._threads.append(worker)
+                self._start_workers(target)
             finally:
                 # If the OS cannot create another thread, retain every started
                 # worker and an honest capacity; the creation error still reaches
@@ -112,6 +116,8 @@ class BrowserWorkPool:
 
     def set_thumbnail_mode(self, enabled: bool):
         with self._condition:
+            if self._thumbnail_mode == bool(enabled):
+                return
             if enabled and not self._thumbnail_mode:
                 self._seen['thumbnail'] = False
             self._thumbnail_mode = bool(enabled)
@@ -151,7 +157,8 @@ class BrowserWorkPool:
                 raise ValueError('This pool has no analysis capacity')
             self._seen[kind] = True
             heapq.heappush(self._queues[kind], _Job(priority, next(self._sequence), future, action))
-            self._condition.notify_all()
+            # 同构线程可执行任意一种 action。新增一项只需唤醒一个线程，配额释放时再广播。
+            self._condition.notify()
         return future
 
     def submit(self, function, *args, priority=METADATA, cancelled=lambda: False, **kwargs):
@@ -162,7 +169,8 @@ class BrowserWorkPool:
 
     @staticmethod
     def _cancel(future):
-        if not future.done() and future.cancel():
+        # 只在任务从队列移除时调用一次，也要通知已由调用方直接 cancel 的 Future。
+        if future.cancel():
             # Future.wait() also needs the cancellation notification normally
             # supplied by an executor worker picking the cancelled work item.
             future.set_running_or_notify_cancel()
@@ -178,21 +186,36 @@ class BrowserWorkPool:
 
     def cancel(self, future):
         with self._condition:
-            self._cancel(future)
-            self._condition.notify_all()
+            if future.running() or (future.done() and not future.cancelled()):
+                return
+            # 滚动时旧预取可能一直排在新可见项后面，立即撤出，释放任务引用及需求额度。
+            for queue in self._queues.values():
+                for index, job in enumerate(queue):
+                    if job.future is future:
+                        queue.pop(index)
+                        heapq.heapify(queue)
+                        self._cancel(future)
+                        self._condition.notify_all()
+                        return
 
     def cancel_pending(self):
         """Purge cancelled generations without waiting behind a slow decode."""
         with self._condition:
-            for kind, queue in self._queues.items():
+            removed = []
+            for queue in self._queues.values():
                 kept = []
                 for job in queue:
                     if job.future.cancelled() or job.action.is_cancelled():
-                        self._cancel(job.future)
+                        removed.append(job.future)
                     else:
                         kept.append(job)
-                heapq.heapify(kept)
-                self._queues[kind] = kept
+                if len(kept) != len(queue):
+                    # _take 在取消堆顶时可能通过回调重入这里。原地更新，避免它再遍历旧堆。
+                    queue[:] = kept
+                    heapq.heapify(queue)
+            # cancel 会同步调用 done 回调。先撤出整批，避免回调重入时重复取消或丢失新任务。
+            for future in removed:
+                self._cancel(future)
             self._condition.notify_all()
 
     def _demand(self, kind):
@@ -216,7 +239,8 @@ class BrowserWorkPool:
                     continue
                 self._active[kind] += 1
                 return kind, job
-            self._condition.wait(0.05)
+            # 空池不轮询；仅有排队任务时兼容只翻转取消标记、没有显式通知的调用者。
+            self._condition.wait(0.05 if any(self._queues.values()) else None)
 
     def _run(self):
         # An ExifTool session belongs to one actual pool thread, not one batch.
@@ -234,6 +258,7 @@ class BrowserWorkPool:
                     with context:
                         value = job.action.execute()
                     job.future.set_result(value)
+                    del value
                 except BaseException as exc:
                     job.future.set_exception(exc)
                 finally:
@@ -243,9 +268,12 @@ class BrowserWorkPool:
                         self._completed += 1
                         self._max_queue_ms = max(self._max_queue_ms, wait_ms)
                         self._max_run_ms = max(self._max_run_ms, run_ms)
-                        self._condition.notify_all()
+                        if kind == WorkKind.ANALYSIS or not self._demand(kind):
+                            self._condition.notify_all()
                     if run_ms >= 2000:
                         _log.info('[browser.pool] slow_task kind=%s queue_ms=%.1f run_ms=%.1f', kind, wait_ms, run_ms)
+                    # 下一次 _take 可能长期休眠，不能让每个空闲线程都持有上次的加载器和目录数据。
+                    del job
 
     def snapshot(self):
         with self._condition:
@@ -262,10 +290,11 @@ class BrowserWorkPool:
             raise RuntimeError('Only the browser owner may close its worker pool')
         with self._condition:
             self._closed = True
+            removed = [job.future for queue in self._queues.values() for job in queue]
             for queue in self._queues.values():
-                for job in queue:
-                    self._cancel(job.future)
                 queue.clear()
+            for future in removed:
+                self._cancel(future)
             self._condition.notify_all()
 
     def is_finished(self):

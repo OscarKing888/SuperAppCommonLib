@@ -387,34 +387,33 @@ def read_full_metadata_snapshot(paths, source_reader, *, profile="full", cancell
     a source read racing an accepted edit cannot replace the newer revision.
     """
     from app_common.exif_io.metadata_store import get_store
+    from app_common.exif_io.xmp_sidecar import XmpReadBatch, read_xmp_sidecar
 
     resolved = list(dict.fromkeys(Path(path).resolve(strict=False) for path in paths))
     names = [os.path.normpath(str(path)) for path in resolved]
     if not names or (cancelled is not None and cancelled()):
         return {}
     store = get_store()
-    signatures = full_metadata_signatures(names, profile)
+    sample = XmpReadBatch()
+    signatures = full_metadata_signatures(names, profile, sample=sample)
+    if cancelled is not None and cancelled():
+        return {}
     try:
         cached = {path: record for path, record in
                   store.read_many(names, profile=profile, signatures=signatures).items()
                   if record.get("_metadata_read_ok") is True and _metadata_read_succeeded(record)}
-        expected = store.revisions(names, signatures=signatures)
+        # 仅后续需要写入的条目才需要版本屏障。整批命中时无需再往返数据库。
+        missing = [path for path, name in zip(resolved, names) if name not in cached]
+        expected = store.revisions(missing, signatures=signatures) if missing else {}
     except Exception:
         # A rebuildable read cache failure must not hide source metadata.
-        store, cached, expected = None, {}, {}
-    missing = [path for path in resolved if os.path.normpath(str(path)) not in cached]
-    base_map = dict(source_reader(missing) or {}) if missing else {}
+        store, cached, expected, missing = None, {}, {}, resolved
+    out = {path: dict(cached[name]) for path, name in zip(resolved, names) if name in cached}
+    if not missing or (cancelled is not None and cancelled()):
+        return out
+    base_map = dict(source_reader(missing) or {})
     for path in missing:
         base_map.setdefault(path, {"SourceFile": str(path), "_metadata_read_ok": False})
-    out = {path: dict(cached[os.path.normpath(str(path))]) for path in resolved
-           if os.path.normpath(str(path)) in cached}
-    if not base_map:
-        return out
-
-    try:
-        from app_common.exif_io.xmp_sidecar import read_xmp_sidecar  # 局部导入避免循环
-    except Exception:
-        read_xmp_sidecar = None
 
     fresh = {}
     failed = []
@@ -424,15 +423,16 @@ def read_full_metadata_snapshot(paths, source_reader, *, profile="full", cancell
         merged = dict(base_rec or {})
         read_ok = _metadata_read_succeeded(merged)
         merged.setdefault("SourceFile", str(resolved_path))
-        if callable(read_xmp_sidecar):
-            try:
-                xmp_rows = read_xmp_sidecar(str(resolved_path))
-            except Exception:
-                xmp_rows = []
-            if xmp_rows:
-                sidecar = _xmp_rows_to_flat_dict(resolved_path, xmp_rows)
-                _overlay_xmp_aliases(sidecar)
-                merged.update(sidecar)
+        # 已在批量查找时排除了没有侧车的路径，不能再为每一张无侧车的照片扫描整个目录。
+        try:
+            xmp_rows = read_xmp_sidecar(str(resolved_path), sample=sample)
+        except Exception:
+            xmp_rows = []
+            read_ok = False
+        if xmp_rows:
+            sidecar = _xmp_rows_to_flat_dict(resolved_path, xmp_rows)
+            _overlay_xmp_aliases(sidecar)
+            merged.update(sidecar)
         _overlay_generic_aliases(merged)
         merged["_metadata_read_ok"] = read_ok
         merged["_metadata_complete"] = read_ok
@@ -530,7 +530,7 @@ def _metadata_read_succeeded(record):
                for key in record)
 
 
-def full_metadata_signatures(paths, profile="full"):
+def full_metadata_signatures(paths, profile="full", *, sample=None):
     """Source/sidecar validation for complete snapshots, without Qt imports."""
     from .metadata_sqlite import file_stamp, sidecar_stamp
     from .xmp_sidecar import find_xmp_sidecars
@@ -541,6 +541,9 @@ def full_metadata_signatures(paths, profile="full"):
     paths = tuple(paths)
     get_store().prepare_paths(paths, refresh=True)
     sidecars = find_xmp_sidecars(paths)
+    if sample is not None:
+        sample.sidecars = sidecars
+    stamps = sample.stamps if sample is not None else {}
     result = {}
     for path in paths:
         norm = os.path.normpath(str(path))
@@ -548,11 +551,16 @@ def full_metadata_signatures(paths, profile="full"):
         if source is None:
             continue
         sidecar = sidecars.get(norm)
-        stamp = sidecar_stamp(sidecar) if sidecar else None
+        if sidecar and sidecar not in stamps:
+            stamps[sidecar] = sidecar_stamp(sidecar, packets=sample.packets if sample is not None else None)
+        stamp = stamps.get(sidecar)
         if sidecar and stamp is None:
             continue
         result[norm] = (source, (os.path.normcase(os.path.abspath(sidecar)), stamp)
                         if sidecar else None, profile)
+        if sidecar and profile in ("full", "full-pillow", "full-display"):
+            # 旧完整快照可能把 XML 读取失败当成空数据。只重新核验带侧车的完整快照。
+            result[norm] += ("xmp-checked-v1",)
     return result
 
 

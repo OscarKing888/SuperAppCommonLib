@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import replace
+from functools import cached_property
+from weakref import WeakValueDictionary
 from app_common.video import is_video
 from app_common.file_browser._work_pool import VISIBLE, PREFETCH, PERSISTENT, BrowserPoolClosed
-from app_common.file_browser._work_action import ThumbnailAction, PersistentThumbnailAction
+from app_common.file_browser._work_action import WorkerAction, ThumbnailAction, PersistentThumbnailAction
 from app_common.file_browser._work_policy import WorkKind
 
 from app_common.file_browser._browser_core import *
+
+
+def _wake_on_completion(future, event):
+    # 只捕获事件，不让 Future 长期持有整个 QThread 和目录快照。
+    future.add_done_callback(lambda _: event.set())
+
 
 def _compute_thumb_cache_max_bytes() -> int:
     """Budget for the thumbnail QImage memory cache.
@@ -138,6 +146,8 @@ class ThumbnailMemoryCache:
             base = QImage(base)
         if base.isNull():
             return None
+        if max(base.width(), base.height()) <= requested_size:
+            return base
         return _scale_qimage_for_thumb(base, requested_size)
 
     def put(self, source_path: str, requested_size: int, image: QImage, *, generation: int | None = None) -> None:
@@ -276,6 +286,7 @@ class ThumbnailLoader(QThread):
         self._visible_paths: set[str] = set()
         self._seq = 0                      # monotonic counter for stable FIFO within same priority
         self._queue_lock = threading.Lock()
+        self._wake_event = threading.Event()
         self._profile_lock = threading.Lock()
         self._profile_enabled = _thumb_profile_enabled()
         self._profile_started_at = _time.perf_counter()
@@ -372,11 +383,12 @@ class ThumbnailLoader(QThread):
         visible_paths: list[str] | None = None,
         prefetch_paths: list[str] | None = None,
     ) -> None:
-        desired = set(self._normalize_unique_paths(visible_paths))
-        desired.update(self._normalize_unique_paths(prefetch_paths))
+        visible = set(self._normalize_unique_paths(visible_paths))
+        desired = visible.union(self._normalize_unique_paths(prefetch_paths))
         with self._queue_lock:
-            self._visible_paths = set(self._normalize_unique_paths(visible_paths))
+            self._visible_paths = visible
             self._desired_paths = desired
+        self._wake_event.set()
 
     def replace_pending(
         self,
@@ -413,6 +425,7 @@ class ThumbnailLoader(QThread):
                 self._task_queue.put_nowait((self.PRIORITY_PREFETCH, self._seq, norm))
                 self._queued.add(norm)
                 replaced += 1
+        self._wake_event.set()
         return replaced
 
     def wants_path(self, path: str) -> bool:
@@ -422,14 +435,15 @@ class ThumbnailLoader(QThread):
 
     def _resolve_load_target_path(self, path: str) -> str:
         norm_path = os.path.normpath(path)
+        # 小档不能登记成大档命中，否则提高尺寸后会一直复用模糊的小图。
+        sizes = [size for size in _effective_persistent_thumb_cache_sizes(self._size) if size >= self._size]
         if self._fast_cache_check:
             cached = _existing_persistent_thumb_cache_path_for_file(
                 norm_path, self._current_dir, requested_size=self._size,
-                candidate_sizes=_effective_persistent_thumb_cache_sizes(self._size),
+                candidate_sizes=sizes,
                 selected_dir=self._current_dir, existence_only=True,
             )
-            if cached:
-                return cached
+            return cached or _resolve_thumb_source_path(norm_path, self._report_cache, self._current_dir)
         source_path = _resolve_thumb_source_path(norm_path, self._report_cache, self._current_dir)
         source_stamp = _thumb_source_stamp(norm_path, source_path)
         persistent_path = _existing_persistent_thumb_cache_path_for_file(
@@ -437,7 +451,7 @@ class ThumbnailLoader(QThread):
             self._current_dir,
             requested_size=self._size,
             source_stamp=source_stamp,
-            candidate_sizes=_effective_persistent_thumb_cache_sizes(self._size),
+            candidate_sizes=sizes,
             selected_dir=self._current_dir,
         )
         if persistent_path:
@@ -469,6 +483,7 @@ class ThumbnailLoader(QThread):
                     self._profile_enqueued_visible += added
                 else:
                     self._profile_enqueued_prefetch += added
+        self._wake_event.set()
         return added
 
     def promote(self, paths: list[str]) -> int:
@@ -484,10 +499,12 @@ class ThumbnailLoader(QThread):
         with self._queue_lock:
             for path in paths:
                 norm = os.path.normpath(path)
+                self._desired_paths.add(norm)
+                if norm in self._visible_paths and norm in self._queued:
+                    continue
                 self._visible_paths.add(norm)
                 if norm in self._loaded:
                     continue
-                self._desired_paths.add(norm)
                 self._seq += 1
                 self._task_queue.put_nowait((self.PRIORITY_VISIBLE, self._seq, norm))
                 self._queued.add(norm)  # idempotent; may already be present
@@ -495,6 +512,7 @@ class ThumbnailLoader(QThread):
         if self._profile_enabled and promoted > 0:
             with self._profile_lock:
                 self._profile_promoted += promoted
+        self._wake_event.set()
         return promoted
 
     def stop(self) -> None:
@@ -502,6 +520,7 @@ class ThumbnailLoader(QThread):
         self.requestInterruption()
         with self._queue_lock:
             self._desired_paths.clear()
+        self._wake_event.set()
         if self._work_pool is not None:
             self._work_pool.cancel_pending()
 
@@ -541,7 +560,6 @@ class ThumbnailLoader(QThread):
         cache = self._thumb_cache
         generation = cache.generation(path_to_load) if cache is not None else None
         load_size = self._size
-        load_target_path = self._resolve_load_target_path(path_to_load)
 
         # ── 1. Memory cache ──────────────────────────────────────────────────
         if cache is not None:
@@ -556,6 +574,9 @@ class ThumbnailLoader(QThread):
                 )
                 return
 
+        load_target_path = self._resolve_load_target_path(path_to_load)
+        if stopped():
+            return
         ext = Path(load_target_path).suffix.lower()
 
         if self._fast_cache_check and load_target_path.endswith('.thumb.jpg'):
@@ -566,12 +587,16 @@ class ThumbnailLoader(QThread):
                 if cache is not None:
                     cache.put(path_to_load, load_size, qimg, generation=generation)
                 safe_emit(qimg)
+                self._profile_record_decode(
+                    path_to_load, elapsed_s=_time.perf_counter() - load_started_at,
+                    frames_emitted=emitted_frames, disk_hit=True,
+                )
                 return
             # 文件存在但不可解码时保留缓存，用户可用“刷新缩略图”主动重建。
             return
 
         # ── 2. JPEG / RAW: disk cache then progressive pipeline ──────────────
-        if ext in thumb_stream._JPEG_EXTENSIONS or ext in thumb_stream._RAW_EXTENSIONS:
+        if allow_progressive and (ext in thumb_stream._JPEG_EXTENSIONS or ext in thumb_stream._RAW_EXTENSIONS):
             try:
                 mtime = os.path.getmtime(load_target_path)
             except Exception:
@@ -591,24 +616,6 @@ class ThumbnailLoader(QThread):
                 return
 
             # Progressive decode – emit each frame as it arrives
-            if not allow_progressive:
-                qimg = _load_thumbnail_image(load_target_path, load_size, self._current_dir)
-                if qimg is None or qimg.isNull() or stopped():
-                    return
-                if cache is not None:
-                    cache.put(path_to_load, load_size, qimg, generation=generation)
-                    cached = cache.get(path_to_load, load_size)
-                    if cached is not None and not cached.isNull():
-                        qimg = cached
-                safe_emit(qimg)
-                self._profile_record_decode(
-                    path_to_load,
-                    elapsed_s=_time.perf_counter() - load_started_at,
-                    frames_emitted=emitted_frames,
-                    single_shot=True,
-                )
-                return
-
             final_qimg: QImage | None = None
             for rgb_result in thumb_stream.iter_thumbnail_rgb_progressive(
                 load_target_path, load_size, stopped
@@ -632,7 +639,7 @@ class ThumbnailLoader(QThread):
                     progressive=True,
                 )
 
-        # ── 3. Other formats: single-shot load (handles disk cache internally) ─
+        # 预取和非渐进格式只查一次磁盘缓存，由单次解码入口统一处理。
         else:
             if is_video(load_target_path):
                 qimg = _load_thumbnail_image(load_target_path, load_size, self._current_dir, cancelled=stopped)
@@ -661,6 +668,8 @@ class ThumbnailLoader(QThread):
         try:
             producer = self._work_pool.begin_producer(WorkKind.THUMBNAIL)
             while not stopped():
+                # 先清事件再看状态，完成和视口变化即使发生在 wait 前也不会漏掉。
+                self._wake_event.clear()
                 for future, (priority, path) in list(pending.items()):
                     with self._queue_lock:
                         desired_priority = self.PRIORITY_VISIBLE if path in self._visible_paths else self.PRIORITY_PREFETCH
@@ -677,12 +686,16 @@ class ThumbnailLoader(QThread):
                     if not future.done():
                         continue
                     pending.pop(future)
-                    if future.cancelled():
-                        with self._queue_lock:
-                            self._loaded.discard(path)
-                        if self.wants_path(path):
-                            self.enqueue([path], priority=priority)
-                    else:
+                    with self._queue_lock:
+                        # 连续滚动时只保留在途路径。已完成的图片可能已从视图或内存淘汰，
+                        # 再次滚回时不能被本轮历史记录永久挡住。
+                        self._loaded.discard(path)
+                        if future.cancelled() and path in self._desired_paths and path not in self._queued:
+                            priority = self.PRIORITY_VISIBLE if path in self._visible_paths else self.PRIORITY_PREFETCH
+                            self._seq += 1
+                            self._task_queue.put_nowait((priority, self._seq, path))
+                            self._queued.add(path)
+                    if not future.cancelled():
                         try:
                             future.result()
                         except Exception:
@@ -693,6 +706,8 @@ class ThumbnailLoader(QThread):
                             priority, _, path = self._task_queue.get_nowait()
                         except _queue.Empty:
                             break
+                        if path not in self._queued:
+                            continue  # promote 提升优先级后留下的旧预取条目。
                         self._queued.discard(path)
                         if path in self._loaded or path not in self._desired_paths:
                             continue
@@ -704,19 +719,18 @@ class ThumbnailLoader(QThread):
                         kind=WorkKind.THUMBNAIL,
                         priority=VISIBLE if priority == self.PRIORITY_VISIBLE else PREFETCH)
                     pending[future] = (priority, path)
+                    _wake_on_completion(future, self._wake_event)
                 if not pending:
                     if self._task_queue.empty():
                         break
-                else:
-                    _futures.wait([f for f in pending if not f.done()], timeout=0.025,
-                                  return_when=_futures.FIRST_COMPLETED)
+                elif not stopped():
+                    self._wake_event.wait()
         except BrowserPoolClosed:
             self._stop_flag = True
         finally:
             for future in pending:
                 self._work_pool.cancel(future)
-            while any(not f.done() for f in pending):
-                _futures.wait([f for f in pending if not f.done()], timeout=0.05)
+            _futures.wait(pending)
             self._work_pool.end_producer(WorkKind.THUMBNAIL, producer)
 
     def run(self) -> None:
@@ -851,6 +865,18 @@ class ThumbnailLoader(QThread):
 _PersistentThumbKey = tuple[str, str, str, tuple[int, ...], int]
 
 
+def _thumb_input_versions(source: str, target: str) -> dict[str, tuple]:
+    """原图和实际解码文件各查一次。保留浮点时间供旧哈希键使用，额外字段用于识别替换。"""
+    versions = {}
+    for path in dict.fromkeys((source, target)):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        versions[path] = (st.st_mtime, st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino, st.st_ctime_ns)
+    return versions
+
+
 @dataclass(frozen=True)
 class PersistentThumbCacheTask:
     source_path: str
@@ -862,7 +888,7 @@ class PersistentThumbCacheTask:
     refresh_id: int = 0
     refresh_source_path: str = ""
 
-    @property
+    @cached_property
     def key(self) -> _PersistentThumbKey:
         return (
             _path_key(self.source_path),
@@ -870,6 +896,32 @@ class PersistentThumbCacheTask:
             _path_key(self.report_root_dir),
             tuple(int(size) for size in self.sizes),
             self.refresh_id,
+        )
+
+
+@dataclass
+class PersistentThumbPlan:
+    tasks: list[PersistentThumbCacheTask] = field(default_factory=list)
+    scope_dirs: list[str] = field(default_factory=list)
+    missing_count: int = 0
+
+
+class PersistentThumbnailPlanAction(WorkerAction):
+    """在共享池内查找缓存目录、报告根目录并准备各张照片的任务。"""
+
+    def __init__(self, paths, current_dir, *, report_cache, sizes, fast_cache_check):
+        self.cancel_event = threading.Event()
+        super().__init__(cancelled=self.cancel_event.is_set)
+        self.paths = tuple(paths)
+        self.current_dir = current_dir
+        self.report_cache = report_cache
+        self.sizes = tuple(sizes)
+        self.fast_cache_check = fast_cache_check
+
+    def execute(self):
+        return PersistentThumbCacheWorker.prepare_plan(
+            self.paths, self.current_dir, report_cache=self.report_cache, sizes=self.sizes,
+            fast_cache_check=self.fast_cache_check, cancelled=self.is_cancelled,
         )
 
 
@@ -895,14 +947,14 @@ class PersistentThumbCacheWorker(QThread):
         super().__init__(parent)
         self._work_pool = work_pool
         self._fast_cache_check = bool(fast_cache_check)
-        self._source_locks: dict[str, threading.Lock] = {}
+        self._source_locks = WeakValueDictionary()
         self._refresh_serial = 0
         self._latest_refresh: dict[str, int] = {}
         self._task_queue: _queue.PriorityQueue = _queue.PriorityQueue()
         self._queue_lock = threading.RLock()
         self._wake_event = threading.Event()
         self._seq = 0
-        self._inflight_keys: set[_PersistentThumbKey] = set()
+        self._inflight: dict[_PersistentThumbKey, PersistentThumbCacheTask] = {}
         self._completed_results: dict[_PersistentThumbKey, tuple[int, int, int]] = {}
         self._focus_keys: set[_PersistentThumbKey] = set()
         self._focus_done_keys: set[_PersistentThumbKey] = set()
@@ -925,10 +977,14 @@ class PersistentThumbCacheWorker(QThread):
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._wake_event.set()
         self.requestInterruption()
         if self._work_pool is not None:
             self._work_pool.cancel_pending()
+
+    def requestInterruption(self) -> None:
+        # Qt 的中断标记不会唤醒 Python Event，空闲的常驻协调器也必须及时退出。
+        super().requestInterruption()
+        self._wake_event.set()
 
     @staticmethod
     def _normalize_sizes(sizes: list[int] | tuple[int, ...] | None) -> tuple[int, ...]:
@@ -942,22 +998,42 @@ class PersistentThumbCacheWorker(QThread):
         return tuple(normalized_sizes or _persistent_thumb_cache_sizes())
 
     @staticmethod
-    def _build_tasks(
-        paths: list[str] | None,
+    def _build_tasks(paths, current_dir, **options) -> list[PersistentThumbCacheTask]:
+        return PersistentThumbCacheWorker.prepare_plan(paths, current_dir, **options).tasks
+
+    @staticmethod
+    def prepare_plan(
+        paths: list[str] | tuple[str, ...] | None,
         current_dir: str,
         *,
         report_cache: dict | None,
         sizes: list[int] | tuple[int, ...] | None,
         allow_local_cache: bool = False,
-    ) -> list[PersistentThumbCacheTask]:
+        fast_cache_check: bool = False,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> PersistentThumbPlan:
         current_dir_norm = os.path.normpath(current_dir) if current_dir else ""
         sizes_tuple = PersistentThumbCacheWorker._normalize_sizes(sizes)
         cache = report_cache or {}
-        result: list[PersistentThumbCacheTask] = []
+        plan = PersistentThumbPlan()
         seen: set[_PersistentThumbKey] = set()
+        scopes, report_roots = {}, {}
+        seen_scopes = set()
         for source_path in ThumbnailLoader._normalize_unique_paths(paths or []):
-            if not allow_local_cache and current_dir_norm and not _find_cache_superpicky_dir_for_file(source_path, current_dir_norm):
-                continue
+            if cancelled():
+                return PersistentThumbPlan()
+            directory = os.path.dirname(source_path)
+            # 缓存目录和报告根目录的查找规则不同，只在本批内分别按目录复用。
+            if not allow_local_cache and current_dir_norm:
+                if directory not in scopes:
+                    scope = _find_cache_superpicky_dir_for_file(source_path, current_dir_norm)
+                    scopes[directory] = scope
+                    if scope and _path_key(scope) not in seen_scopes:
+                        seen_scopes.add(_path_key(scope))
+                        plan.scope_dirs.append(scope)
+                if not scopes[directory]:
+                    plan.missing_count += 1
+                    continue
             report_row = _report_row_from_cache_for_path(source_path, cache)
             report_root_dir = ""
             report_cache_for_task = cache
@@ -965,19 +1041,22 @@ class PersistentThumbCacheWorker(QThread):
                 report_root_dir = str(report_row.get("_report_root_dir") or "").strip()
                 report_cache_for_task = {Path(source_path).stem: report_row}
             if not report_root_dir:
-                report_root_dir = _report_root_dir_for_file(source_path, current_dir_norm)
+                if directory not in report_roots:
+                    report_roots[directory] = _report_root_dir_for_file(source_path, current_dir_norm)
+                report_root_dir = report_roots[directory]
             task = PersistentThumbCacheTask(
                 source_path=os.path.normpath(source_path),
                 current_dir=current_dir_norm,
                 report_cache=report_cache_for_task,
                 report_root_dir=os.path.normpath(report_root_dir) if report_root_dir else current_dir_norm,
                 sizes=sizes_tuple,
+                fast_cache_check=fast_cache_check,
             )
             if task.key in seen:
                 continue
             seen.add(task.key)
-            result.append(task)
-        return result
+            plan.tasks.append(task)
+        return plan
 
     def enqueue_paths(
         self,
@@ -997,22 +1076,36 @@ class PersistentThumbCacheWorker(QThread):
             report_cache=report_cache,
             sizes=sizes,
             allow_local_cache=force_refresh,
+            fast_cache_check=self._fast_cache_check,
         )
+        return self.enqueue_tasks(tasks, priority=priority, replace_focus=replace_focus,
+                                  force_refresh=force_refresh, source_paths=source_paths)
+
+    def enqueue_tasks(self, tasks, *, priority, replace_focus=False, force_refresh=False, source_paths=None):
+        """提交已准备的任务。共享池模式在此只更新队列，不访问照片所在的磁盘。"""
         with self._queue_lock:
             if force_refresh:
                 self._refresh_serial += 1
-            tasks = [replace(
-                task, fast_cache_check=self._fast_cache_check,
-                refresh_id=self._refresh_serial if force_refresh else 0,
-                refresh_source_path=(source_paths or {}).get(task.source_path, task.source_path) if force_refresh else "",
-            ) for task in tasks]
-            for task in tasks:
-                source_key = _path_key(task.source_path)
-                self._source_locks.setdefault(source_key, threading.Lock())
-                if force_refresh:
-                    self._latest_refresh[source_key] = task.refresh_id
+                tasks = [replace(
+                    task, refresh_id=self._refresh_serial,
+                    refresh_source_path=(source_paths or {}).get(task.source_path, task.source_path),
+                ) for task in tasks]
+                for task in tasks:
+                    self._latest_refresh[task.key[0]] = task.refresh_id
             if replace_focus:
                 self._focus_keys = {task.key for task in tasks}
+                if self._work_pool is not None:
+                    # 移除过期的后台队列及统计，不打断手动刷新。用任务身份区分
+                    # A → B → A 的两次同名请求，旧 Future 不能结算新一轮进度。
+                    queued = self._task_queue
+                    self._task_queue = _queue.PriorityQueue()
+                    for entry in queued.queue:
+                        if entry[2].refresh_id and not self._refresh_is_obsolete(entry[2]):
+                            self._task_queue.put_nowait(entry)
+                    self._inflight = {key: task for key, task in self._inflight.items()
+                                      if task.refresh_id or key in self._focus_keys}
+                    self._completed_results = {key: value for key, value in self._completed_results.items()
+                                               if key in self._focus_keys and not value[2]}
                 self._rebuild_focus_counters_locked()
             elif force_refresh:
                 # 显式刷新追加到当前进度，不取消同目录尚未完成的自动任务。
@@ -1022,12 +1115,12 @@ class PersistentThumbCacheWorker(QThread):
                 self._rebuild_focus_counters_locked()
             added = 0
             for task in tasks:
-                if task.key in self._completed_results or task.key in self._inflight_keys:
+                if task.key in self._completed_results or task.key in self._inflight:
                     continue
                 self._seq += 1
                 self._task_queue.put_nowait((int(priority), self._seq, task))
                 added += 1
-            if added:
+            if added or replace_focus:
                 self._wake_event.set()
             done, total, generated, skipped, failed, current_path = self._focus_snapshot_locked()
         self.progress_updated.emit(done, total, generated, skipped, failed, current_path)
@@ -1059,15 +1152,19 @@ class PersistentThumbCacheWorker(QThread):
             self._focus_current_path,
         )
 
+    def focus_snapshot(self):
+        with self._queue_lock:
+            return self._focus_snapshot_locked()
+
     def _pop_next_task_locked(self) -> PersistentThumbCacheTask | None:
         while True:
             try:
                 _priority, _seq, task = self._task_queue.get_nowait()
             except _queue.Empty:
                 return None
-            if task.key in self._completed_results or task.key in self._inflight_keys:
+            if task.key in self._completed_results or task.key in self._inflight:
                 continue
-            self._inflight_keys.add(task.key)
+            self._inflight[task.key] = task
             return task
 
     @staticmethod
@@ -1076,13 +1173,18 @@ class PersistentThumbCacheWorker(QThread):
         if stop_event.is_set():
             return source_path, 0, 0, 1
         # 快速模式先查文件名；全命中时不打开 JPEG，也不读取源图/预览时间戳。
+        cache_paths = _PersistentThumbPaths.resolve(source_path, task.current_dir, task.current_dir)
+        if not cache_paths.scope and not task.refresh_id:
+            return source_path, 0, 1, 0
         load_target_path = ""
         source_stamp = None
+        inputs = None
         if not task.fast_cache_check and not task.refresh_id:
             load_target_path = _resolve_thumb_source_path(
                 source_path, task.report_cache, task.report_root_dir or task.current_dir,
             )
-            source_stamp = _thumb_source_stamp(source_path, load_target_path)
+            inputs = _thumb_input_versions(source_path, load_target_path)
+            source_stamp = max((v[0] for v in inputs.values()), default=0.0)
         missing_sizes = [
             size
             for size in task.sizes
@@ -1093,6 +1195,7 @@ class PersistentThumbCacheWorker(QThread):
                 source_stamp=source_stamp,
                 selected_dir=task.current_dir,
                 existence_only=task.fast_cache_check,
+                cache_paths=cache_paths,
             )
         ]
         if not missing_sizes:
@@ -1105,37 +1208,48 @@ class PersistentThumbCacheWorker(QThread):
                 size for size in _THUMB_SIZE_STEPS
                 if _existing_persistent_thumb_cache_path_for_exact_size(
                     source_path, task.current_dir, size, selected_dir=task.current_dir,
-                    existence_only=True,
+                    existence_only=True, cache_paths=cache_paths,
                 )
             })
             load_target_path = task.refresh_source_path or source_path
+        elif not load_target_path:
+            load_target_path = _resolve_thumb_source_path(
+                source_path, task.report_cache, task.report_root_dir or task.current_dir,
+            )
+        if inputs is None:
+            inputs = _thumb_input_versions(source_path, load_target_path)
+            source_stamp = max((v[0] for v in inputs.values()), default=0.0)
+        if load_target_path not in inputs:
+            return source_path, 0, 0, 1
+        input_mtime = inputs[load_target_path][0]
+        if task.refresh_id:
             from app_common.video import video_thumbnail_rgb
             result = (video_thumbnail_rgb(load_target_path, max(missing_sizes), cancelled=stop_event.is_set)
                       if is_video(load_target_path)
                       else thumb_stream.load_thumbnail_rgb(load_target_path, max(missing_sizes)))
             base_image = _rgb_bytes_to_qimage(*result) if result is not None else None
         else:
-            load_target_path = load_target_path or _resolve_thumb_source_path(
-                source_path, task.report_cache, task.report_root_dir or task.current_dir,
-            )
-            if is_video(load_target_path):
-                base_image = _load_thumbnail_image(load_target_path, max(missing_sizes), task.current_dir,
-                                                   cancelled=stop_event.is_set)
-            else:
-                base_image = _load_thumbnail_image(load_target_path, max(missing_sizes), task.current_dir)
-        source_stamp = _thumb_source_stamp(source_path, load_target_path)
+            # 可复用视口留下的临时图。这里直接生成正式各档，无需再编码一份同尺寸哈希 JPEG。
+            base_image = _load_thumbnail_image(load_target_path, max(missing_sizes), task.current_dir,
+                                               cancelled=stop_event.is_set, write_cache=False, mtime=input_mtime)
+        if stop_event.is_set():
+            return source_path, 0, 0, 1
         if base_image is None or base_image.isNull():
+            return source_path, 0, 0, 1
+        # 源图或报告预览可能在解码时被替换。不能给旧像素盖上新时间戳，也不能覆盖旧缓存。
+        if _thumb_input_versions(source_path, load_target_path) != inputs:
+            return source_path, 0, 0, 1
+        # 解码期间用户可能清除了缓存目录，不擅自重新创建 .superpicky。
+        if cache_paths.scope and not os.path.isdir(cache_paths.scope):
             return source_path, 0, 0, 1
         wrote_any = False
         failed = False
         for size in missing_sizes:
             if stop_event.is_set():
                 break
-            target_path = _persistent_thumb_cache_path_for_file(
-                source_path, task.current_dir, size, selected_dir=task.current_dir,
-            )
+            target_path = cache_paths.target(size)
             if not target_path and task.refresh_id:
-                target_path = _thumb_disk_cache_path(load_target_path, os.path.getmtime(load_target_path), size, task.current_dir)
+                target_path = _thumb_disk_cache_path(load_target_path, input_mtime, size, task.current_dir)
             output_image = base_image if size >= max(missing_sizes) else _scale_qimage_for_thumb(base_image, size)
             if (
                 target_path
@@ -1149,12 +1263,17 @@ class PersistentThumbCacheWorker(QThread):
         return source_path, int(wrote_any), 0, int(failed or not wrote_any)
 
     def _process_serialized_task(self, task, stop_event):
-        # 同一文件的自动生成和手动刷新串行，防止旧任务晚写覆盖刷新结果。
-        with self._source_locks[_path_key(task.source_path)]:
+        # 仅正在生成或等待同一照片的任务需要锁。持有局部强引用直到完成，
+        # 避免长期驻留的协调器为浏览过的每张照片永久保留一把锁。
+        with self._queue_lock:
+            lock = self._source_locks.get(task.key[0])
+            if lock is None:
+                lock = self._source_locks[task.key[0]] = threading.Lock()
+        with lock:
             return self._process_task(task, stop_event)
 
     def _refresh_is_obsolete(self, task):
-        return bool(task.refresh_id and self._latest_refresh.get(_path_key(task.source_path)) != task.refresh_id)
+        return bool(task.refresh_id and self._latest_refresh.get(task.key[0]) != task.refresh_id)
 
     def _complete_task(
         self,
@@ -1165,8 +1284,11 @@ class PersistentThumbCacheWorker(QThread):
         current_path: str,
     ) -> tuple[int, int, int, int, int, str]:
         with self._queue_lock:
-            self._inflight_keys.discard(task.key)
+            if self._inflight.get(task.key) is not task:
+                return self._focus_snapshot_locked()
+            self._inflight.pop(task.key)
             if task.refresh_id and not self._stop_event.is_set() and not self._refresh_is_obsolete(task):
+                self._latest_refresh.pop(task.key[0], None)
                 self.thumbnail_refreshed.emit(task.source_path, bool(generated))
             self._completed_results[task.key] = (int(generated), int(skipped), int(failed))
             if task.key in self._focus_keys and task.key not in self._focus_done_keys:
@@ -1184,11 +1306,12 @@ class PersistentThumbCacheWorker(QThread):
         def cancelled(task):
             with self._queue_lock:
                 return (self._stop_event.is_set() or self._refresh_is_obsolete(task)
-                        or (not task.refresh_id and task.key not in self._focus_keys))
+                        or self._inflight.get(task.key) is not task)
         try:
             while not self._stop_event.is_set() and not self.isInterruptionRequested():
+                self._wake_event.clear()
                 with self._queue_lock:
-                    unfinished = len(self._focus_done_keys) < len(self._focus_keys)
+                    unfinished = not self._task_queue.empty() or bool(pending)
                 if unfinished and producer is None:
                     producer = self._work_pool.begin_producer(WorkKind.THUMBNAIL)
                 for future, task in list(pending.items()):
@@ -1199,7 +1322,8 @@ class PersistentThumbCacheWorker(QThread):
                     pending.pop(future)
                     if future.cancelled() or cancelled(task):
                         with self._queue_lock:
-                            self._inflight_keys.discard(task.key)
+                            if self._inflight.get(task.key) is task:
+                                self._inflight.pop(task.key)
                         continue
                     try:
                         path, generated, skipped, failed = future.result()
@@ -1218,29 +1342,27 @@ class PersistentThumbCacheWorker(QThread):
                         break
                     if cancelled(task):
                         with self._queue_lock:
-                            self._inflight_keys.discard(task.key)
+                            if self._inflight.get(task.key) is task:
+                                self._inflight.pop(task.key)
                         continue
                     future = self._work_pool.submit_action(
                         PersistentThumbnailAction(self._process_serialized_task, task,
                                                   cancelled=lambda t=task: cancelled(t)),
                         kind=WorkKind.THUMBNAIL, priority=PREFETCH if task.refresh_id else PERSISTENT)
                     pending[future] = task
-                if pending:
-                    _futures.wait([f for f in pending if not f.done()], timeout=0.025,
-                                  return_when=_futures.FIRST_COMPLETED)
-                else:
+                    _wake_on_completion(future, self._wake_event)
+                if not pending:
                     self._work_pool.end_producer(WorkKind.THUMBNAIL, producer)
                     producer = None
-                    self._wake_event.wait(0.05)
-                    self._wake_event.clear()
+                if not self._stop_event.is_set() and not self.isInterruptionRequested():
+                    self._wake_event.wait()
         except BrowserPoolClosed:
             pass  # 关闭与最后一次提交交错时，仍等已运行的任务退出。
         finally:
             self._stop_event.set()
             for future in pending:
                 self._work_pool.cancel(future)
-            while any(not f.done() for f in pending):
-                _futures.wait([f for f in pending if not f.done()], timeout=0.05)
+            _futures.wait(pending)
             with self._queue_lock:
                 snapshot = self._focus_snapshot_locked()
             self._work_pool.end_producer(WorkKind.THUMBNAIL, producer)
