@@ -6,10 +6,12 @@ from pathlib import Path
 import shutil
 import tempfile
 import unicodedata
+import zlib
 import numpy as np
 from PIL import Image
 from app_common.exif_io import get_exiftool_executable_path
 from app_common.exif_io.exiftool_runner import run_exiftool_utf8_args
+from app_common.image_formats import RAW_IMAGE_EXTENSIONS
 from app_common.image_pixels import srgb_profile
 from app_common.image_processing_types import check_cancelled
 
@@ -29,7 +31,8 @@ def write_pixels(path, rgb, alpha, format, profile):
                              maxworkers=1,extrasamples="unassalpha" if alpha is not None else None)
         else:
             import imagecodecs
-            Path(path).write_bytes(imagecodecs.png_encode(pixels))
+            # 高位深照片的低位噪声压缩收益有限，降低无损压缩级别以缩短导出等待。
+            Path(path).write_bytes(imagecodecs.png_encode(pixels, level=2))
     elif format == "jpeg":
         with Image.fromarray(np.rint(np.clip(rgb,0,1)*255).astype(np.uint8)) as image:
             image.save(path,format="JPEG",quality=95,subsampling=0,icc_profile=profile)
@@ -109,6 +112,41 @@ def _exiftool(args: list[str], *, allow_empty=False) -> None:
         raise RuntimeError(f"图像元数据保存失败：{result.stderr or result.stdout}")
 
 
+def _verify_png_chunks(path: Path, cancelled=None) -> None:
+    """用 zlib 流式核对最终 PNG 的每个块，避免两次用 Perl 扫描整幅像素。"""
+    with path.open("rb") as stream:
+        if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("PNG 文件头无效")
+        seen_data = False
+        checked = 0
+        while True:
+            header = stream.read(8)
+            if len(header) != 8:
+                raise ValueError("PNG 数据不完整")
+            length = int.from_bytes(header[:4], "big")
+            kind = header[4:]
+            crc = zlib.crc32(kind)
+            remaining = length
+            while remaining:
+                piece = stream.read(min(remaining, 1024 * 1024))
+                if not piece:
+                    raise ValueError("PNG 数据块被截断")
+                crc = zlib.crc32(piece, crc)
+                remaining -= len(piece)
+                checked += len(piece)
+                if checked >= 1024 * 1024:
+                    check_cancelled(cancelled)
+                    checked = 0
+            if stream.read(4) != crc.to_bytes(4, "big"):
+                raise ValueError(f"PNG 数据块 {kind!r} 校验失败")
+            if kind == b"IDAT":
+                seen_data = True
+            if kind == b"IEND":
+                if length or not seen_data or stream.read(1):
+                    raise ValueError("PNG 文件结构无效")
+                return
+
+
 def copy_output_metadata(source: Path, staged_image: Path, staged_sidecar: Path,
                          rgb: np.ndarray, icc_path: Path, *, cancelled=None,
                          strip_edit_settings=False) -> None:
@@ -116,7 +154,12 @@ def copy_output_metadata(source: Path, staged_image: Path, staged_sidecar: Path,
     # ExifIFD:all 本身也会带入 MakerNotes，必须显式排除整个二进制块；
     # 仅排除 MakerNotes:all（组内字段）仍会产生损坏的 Sony TIFF 隐藏数据引用。
     # XMP 只存于 staged_sidecar；禁止在成片中再次内嵌（JPEG 有单段容量限制）。
-    _exiftool(["-TagsFromFile", str(source), "-ExifIFD:all", "-GPS:all", "-InteropIFD:all",
+    # -fast 让 ExifTool 在写 PNG 时跳过逐块 CRC，-fast2 则会提前停止。非 RAW 源保持
+    # 完整读取，避免遗漏 JPEG 等格式尾部的元数据。发布前统一校验写完的文件。
+    png = staged_image.suffix.lower() == ".png"
+    quick = ["-fast"] if png else []
+    copy_flags = quick if source.suffix.lower() in RAW_IMAGE_EXTENSIONS else []
+    _exiftool([*copy_flags, "-TagsFromFile", str(source), "-ExifIFD:all", "-GPS:all", "-InteropIFD:all",
                "--MakerNotes", "-IFD0:Make", "-IFD0:Model", "-IFD0:Artist", "-IFD0:Copyright",
                "-IFD0:ImageDescription", "-IFD0:ModifyDate", "-IPTC:all", str(staged_image)],
               allow_empty=True)
@@ -135,8 +178,10 @@ def copy_output_metadata(source: Path, staged_image: Path, staged_sidecar: Path,
         thumbnail.close()
         args += [f"-ThumbnailImage<={thumbnail_path}", "-IFD1:Orientation#=1",
                  f"-IFD1:ImageWidth={tw}", f"-IFD1:ImageHeight={th}"]
-    _exiftool([*args, str(staged_image)])
+    _exiftool([*quick, *args, str(staged_image)])
     check_cancelled(cancelled)
+    if png:
+        _verify_png_chunks(staged_image, cancelled)
 
 
 def _name_key(name: str) -> str:
