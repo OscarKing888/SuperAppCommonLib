@@ -909,14 +909,18 @@ class PreviewCanvas(QLabel):
         draw_checker_background(painter, content)
 
         # ── image ─────────────────────────────────────────────────────
+        self._paint_source(painter, draw_rect)
+        self._paint_overlay_layers(painter, draw_rect, content)
+
+        painter.end()
+
+    def _paint_source(self, painter, draw_rect):
+        """只绘制屏幕图像。子类的交互效果不会替换源图或进入叠加层导出。"""
         painter.drawPixmap(
             draw_rect,
             self._source_pixmap,
             QRectF(0, 0, self._source_pixmap.width(), self._source_pixmap.height()),
         )
-        self._paint_overlay_layers(painter, draw_rect, content)
-
-        painter.end()
 
     # ------------------------------------------------------------------
     # Built-in overlay painters (private)

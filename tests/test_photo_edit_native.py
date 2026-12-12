@@ -112,3 +112,53 @@ def test_native_stage_checkpoints_cancel_without_modifying_input():
         render_pixels(pixels,Recipe(steps=[AdjustmentStep("invert")]),cancelled=cancelled)
     assert len(checkpoints)==3
     np.testing.assert_array_equal(pixels,before)
+
+
+def test_parallel_color_bands_match_one_native_pass_including_alpha_and_dither(monkeypatch):
+    import app_common.photo_edit.native as adapter
+    from app_common.photo_edit.model import canonical_json
+    monkeypatch.setattr(adapter.os, "cpu_count", lambda: 8)
+    recipe = Recipe(steps=[AdjustmentStep("curves", {"master": [{"input": 0, "output": .1},
+                                                               {"input": 1, "output": .9}]}),
+                           AdjustmentStep("colorBalance", {"shadows": [-9, 2, 3]}),
+                           AdjustmentStep("gradientMap", {"dither": True})]).validated()
+    image = np.random.default_rng(2).random((2000, 2001, 4), dtype=np.float32)
+    image[:, ::20, 3] = 0
+    reference = native.render(image, canonical_json(recipe.camera), canonical_json(adapter.native_steps(recipe)))
+    np.testing.assert_array_equal(render_pixels(image, recipe), reference)
+
+
+def test_builtin_table_from_full_render_is_reused_on_first_drag_and_matches_the_native_step():
+    import app_common.photo_edit.native as adapter
+    from app_common.photo_edit.model import canonical_json
+    image = pixels()
+    recipe = Recipe(steps=[AdjustmentStep("curves"), AdjustmentStep("colorLookup", {"builtin": "bird_n"})])
+    render_pixels(image, recipe)
+    hits = adapter._builtin_lookup_json.cache_info().hits
+    recipe.steps[0].params["master"] = [{"input": 0, "output": .1}, {"input": 1, "output": 1}]
+    actual = render_pixels(image, recipe, lookup_cache={})
+    assert adapter._builtin_lookup_json.cache_info().hits == hits + 1
+    validated = recipe.validated()
+    expected = native.render(image, canonical_json(validated.camera), canonical_json(adapter.native_steps(validated)))
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_drag_reuses_only_the_unchanged_lookup_within_one_gesture():
+    asset = {"path": "中文.cube", "sha256": "0" * 64}
+    cube = b"LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+    recipe = Recipe(steps=[AdjustmentStep("curves"), AdjustmentStep("colorLookup", {"asset": asset}),
+                           AdjustmentStep("invert")])
+    reads, cache = [], {}
+    image = pixels()
+    def read(ref):
+        reads.append(ref)
+        return "中文.cube", cube
+    for offset in (.2, .4, .1):
+        recipe.steps[0].params["master"] = [{"input": 0, "output": offset}, {"input": 1, "output": 1}]
+        actual = render_pixels(image, recipe, asset_loader=read, lookup_cache=cache)
+        expected = render_pixels(image, recipe, asset_loader=lambda ref: ("中文.cube", cube))
+        np.testing.assert_array_equal(actual, expected)
+    assert reads == [asset]
+    recipe.steps[1].params["dither"] = True
+    render_pixels(image, recipe, asset_loader=read, lookup_cache=cache)
+    assert reads == [asset, asset]

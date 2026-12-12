@@ -104,7 +104,7 @@ class AutoAdjustmentResult:
     step_ids: tuple[str, ...] = ()
 
 
-def prepare_auto_adjustment(state, mode="all", *, cache=None, cancelled=None):
+def prepare_auto_adjustment(state, mode="all", *, cache=None, cancelled=None, developed=None):
     """Analyze the current input and edits in a worker, without mutating state.
 
     Default to integrated basic-group correction. Explicit legacy modes retain
@@ -116,7 +116,7 @@ def prepare_auto_adjustment(state, mode="all", *, cache=None, cancelled=None):
     if mode not in AUTO_MODES:
         raise ValueError("未知自动调节模式")
     if mode == "all":
-        return _prepare_all_adjustments(state, cache=cache, cancelled=cancelled)
+        return _prepare_all_adjustments(state, cache=cache, cancelled=cancelled, developed=developed)
     check_cancelled(cancelled)
     snapshot = PhotoEditState.from_dict(state.source, state.to_dict())
     original = snapshot.current.recipe.validated()
@@ -124,7 +124,8 @@ def prepare_auto_adjustment(state, mode="all", *, cache=None, cancelled=None):
         raise ValueError("最多支持 64 个步骤，请移除一个步骤后再自动调节。")
     recipe = snapshot.current.recipe
     previous = recipe.steps.pop() if _replaceable_step(recipe) else None
-    preview = render_recipe(snapshot, proxy=True, cache=cache, cancelled=cancelled)
+    preview = render_recipe(snapshot, proxy=True, cache=cache, cancelled=cancelled,
+                            developed=developed, histogram=False)
     check_cancelled(cancelled)
     params = auto_levels(preview.rgba, mode)
     check_cancelled(cancelled)
@@ -340,7 +341,7 @@ def auto_basic_parameters(rgba, kind, *, backlit=None, allow_color_balance=True)
     return params
 
 
-def _prepare_all_adjustments(state, *, cache=None, cancelled=None):
+def _prepare_all_adjustments(state, *, cache=None, cancelled=None, developed=None):
     """Recompute the first group of each basic kind, preserving step order/IDs.
 
     Additional instances and creative effects remain untouched. Missing groups
@@ -378,7 +379,8 @@ def _prepare_all_adjustments(state, *, cache=None, cancelled=None):
         check_cancelled(cancelled)
         if step.id in targets:
             snapshot.current.recipe.steps = list(prefix)
-            preview = render_recipe(snapshot, proxy=True, cache=cache, cancelled=cancelled)
+            preview = render_recipe(snapshot, proxy=True, cache=cache, cancelled=cancelled,
+                                    developed=developed, histogram=False)
             if backlit is None:
                 # 一轮内固定场景判断：不能因前一组已抬起暗部，后一组又当作过曝压回去。
                 original_rgb = _sample_rgb(preview.rgba)

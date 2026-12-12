@@ -5,24 +5,38 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 import json
+import logging
 from pathlib import Path
 import threading
+from typing import Protocol
 
 import numpy as np
 from PIL import Image
 
-from app_common.image_pixels import decode_image, probe_image
-from app_common.image_processing_types import check_cancelled
+from app_common.image_formats import RAW_IMAGE_EXTENSIONS
+from app_common.image_pixels import decode_embedded_jpeg, decode_image, probe_image
+from app_common.image_processing_types import ImageProcessingCancelled, check_cancelled
 from app_common.exif_io.photo_meta import PhotoMetaDataXMP
 from .assets import load_asset
 from .cache import ImageCache
-from .model import ALGORITHM_VERSION
+from .model import ALGORITHM_VERSION, Recipe
 from .native import render_pixels
 from .storage import PhotoEditState, fingerprint, EditConflict
 
 _FULL_SLOT = threading.Semaphore(1)
 PROXY_SIDE = 900
 MAX_PIXELS = 64_000_000
+
+
+class DevelopedInput(Protocol):
+    """由显影会话提供的只读母片。临时工作目录和 Qt 对象不进入照片配方。"""
+    key: str
+    label: str
+    size: tuple[int, int]
+    provenance: dict
+
+    def validate(self) -> None: ...
+    def read_rgba(self, cancelled) -> np.ndarray: ...
 
 
 @dataclass
@@ -36,16 +50,20 @@ class RenderResult:
     approximate: bool
     camera_crop: tuple | None = None
     histogram: dict | None = None
+    input_kind: str = ""
 
 
 def resolve_input(state: PhotoEditState) -> Path:
     return resolve_input_geometry(state)[0]
 
 
-def resolve_input_geometry(state: PhotoEditState):
+def resolve_input_geometry(state: PhotoEditState, developed: DevelopedInput | None = None):
     source = Path(state.source)
     if fingerprint(source) != state.fingerprint:
         raise EditConflict("源照片已变化，未使用过期编辑记录")
+    if developed is not None:
+        developed.validate()
+        return source, None
     entry = state.current
     if entry.mode == "original":
         return source,None
@@ -124,71 +142,160 @@ def resize_proxy(rgba, side=PROXY_SIDE):
     return np.ascontiguousarray(np.clip(result,0,1),dtype=np.float32)
 
 
-def decode_source(state: PhotoEditState, *, proxy=False, cache=None, cancelled=None):
+def _decode_file(path, cancelled):
+    if path.suffix.lower() in RAW_IMAGE_EXTENSIONS:
+        from app_common import thumb_stream
+        try:
+            data = thumb_stream.get_raw_preview_jpeg(str(path))
+            check_cancelled(cancelled)
+            if data:
+                decoded = decode_embedded_jpeg(
+                    data, min_long_edge=thumb_stream.RAW_INPROCESS_PREVIEW_MIN_LONG_EDGE, check_size=check_memory)
+                if decoded is not None:
+                    return decoded, "embedded-jpeg"
+        except (ImageProcessingCancelled, MemoryError):
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).warning("照片编辑内嵌 JPEG 不可用，改用 RAW 显影 %s: %s", path, exc)
+    check_memory(*probe_image(path))
     check_cancelled(cancelled)
-    path = resolve_input(state)
-    source_key = ["photo-edit-decode-v1",str(path.absolute()),fingerprint(path)]
-    key = ImageCache.key([source_key,"proxy" if proxy else "full"])
-    hit = cache.get(key) if cache else None
+    return decode_image(path, cancelled=cancelled), "raw" if path.suffix.lower() in RAW_IMAGE_EXTENSIONS else "file"
+
+
+def _store_source(cache, key, rgba, size, kind, *, opaque, cancelled):
+    # 大幅 JPEG / RGB16 的 float RGBA 可能超过整个缓存。只有能逐值还原时才压成整数，
+    # ICC 转换和线性 RAW 显影的高精度结果不会被强制量化。
+    if rgba.nbytes > cache.memory_bytes * .65:
+        for dtype in (np.uint8, np.uint16):
+            # 约五千万像素的 RGB16 加一份 BGRA 显示帧正好能放入默认预算。
+            # 只在空间紧张且解码器确认无透明通道时省略全不透明的 alpha。
+            itemsize = np.dtype(dtype).itemsize
+            tight = rgba.size * (itemsize + 1) > cache.memory_bytes * .95
+            values = rgba[..., :3] if opaque and tight else rgba
+            if values.size * itemsize > cache.memory_bytes:
+                continue
+            maximum = np.float32(np.iinfo(dtype).max)
+            packed = np.empty(values.shape, dtype=dtype)
+            for start in range(0, len(rgba), 128):
+                check_cancelled(cancelled)
+                rows = slice(start, start+128)
+                np.rint(values[rows]*maximum, out=packed[rows], casting="unsafe")
+                if not np.array_equal(packed[rows].astype(np.float32)/maximum, values[rows]):
+                    break
+            else:
+                rgba = packed
+                break
+    cache.put(key, rgba, (size, kind))
+
+
+def _decode_source(state, *, proxy, cache, cancelled, developed):
+    check_cancelled(cancelled)
+    path, crop = resolve_input_geometry(state, developed)
+    source_key = ["photo-edit-decode-v2", str(path.absolute()), fingerprint(path),
+                  developed.key if developed else None]
+    key = ImageCache.key([source_key,"proxy"])
+    hit = cache.get(key) if cache and proxy else None
     if hit is not None:
-        return hit[0],hit[1],path
+        return hit[0], hit[1], path, crop, "proxy", source_key
     full_key = ImageCache.key([source_key,"full"])
-    full = cache.get(full_key) if cache and proxy else None
+    full = cache.get_memory(full_key) if cache else None
     if full is None:
-        width,height = probe_image(path)
-        check_memory(width,height)
+        if developed is not None:
+            check_memory(*developed.size)
+            rgba = developed.read_rgba(cancelled)
+            opaque = True
+            kind = "camera-raw"
+        else:
+            decoded, kind = _decode_file(path, cancelled)
+            check_cancelled(cancelled)
+            height, width = decoded.rgb.shape[:2]
+            opaque = decoded.alpha is None
+            rgba = np.empty((height, width, 4), np.float32)
+            rgba[..., :3] = decoded.rgb
+            rgba[..., 3] = decoded.alpha if decoded.alpha is not None else 1
+            del decoded
+            if state.current.mode == "denoised":
+                kind = "denoised"
+        height,width = rgba.shape[:2]
         check_cancelled(cancelled)
-        decoded = decode_image(path,cancelled=cancelled)
-        height,width = decoded.rgb.shape[:2]
-        check_cancelled(cancelled)
-        alpha = decoded.alpha if decoded.alpha is not None else np.ones((height,width),dtype=np.float32)
-        rgba = np.ascontiguousarray(np.concatenate((decoded.rgb,alpha[...,None]),axis=2),dtype=np.float32)
-        rgba = np.clip(rgba,0,1)
+        np.clip(rgba,0,1,out=rgba)
         if not np.isfinite(rgba).all():
             raise ValueError("解码结果含有无效像素")
         if fingerprint(path) != source_key[2]:
             raise EditConflict("照片在解码期间已变化")
         size = (width,height)
         if cache:
-            cache.put(full_key,rgba,size)
+            _store_source(cache, full_key, rgba, size, kind, opaque=opaque, cancelled=cancelled)
     else:
-        rgba,size = full
+        rgba,(size,kind) = full
+        if rgba.dtype != np.float32:
+            check_memory(*size)
+            maximum = np.float32(np.iinfo(rgba.dtype).max)
+            if rgba.shape[-1] == 3:
+                packed = rgba
+                rgba = np.empty((*packed.shape[:2], 4), np.float32)
+                np.divide(packed, maximum, out=rgba[..., :3])
+                rgba[..., 3] = 1
+            else:
+                rgba = np.divide(rgba, maximum, dtype=np.float32)
     if proxy:
         rgba = resize_proxy(rgba)
         if cache:
-            cache.put(key,rgba,size,persist=True)
-    return rgba,size,path
+            cache.put(key,rgba,size,persist=developed is None)
+    return rgba, size, path, crop, kind, source_key
 
 
-def render_recipe(state: PhotoEditState, *, proxy=True, before=False, cache=None, cancelled=None) -> RenderResult:
+def decode_source(state: PhotoEditState, *, proxy=False, cache=None, cancelled=None, developed=None):
+    return _decode_source(state, proxy=proxy, cache=cache, cancelled=cancelled, developed=developed)[:3]
+
+
+def render_recipe(state: PhotoEditState, *, proxy=True, before=False, cache=None, cancelled=None,
+                  developed: DevelopedInput | None = None, histogram=True, prepare_curve=None) -> RenderResult:
     state = PhotoEditState.from_dict(state.source,state.to_dict())
     with full_resolution_slot(cancelled):
-        pixels,size,path = decode_source(state,proxy=proxy,cache=cache,cancelled=cancelled)
+        pixels, size, path, crop, kind, source_key = _decode_source(
+            state, proxy=proxy, cache=cache, cancelled=cancelled, developed=developed)
         check_cancelled(cancelled)
         recipe = state.current.recipe
         for step in recipe.steps:
             if step.enabled and step.kind == "colorLookup" and step.params.get("asset"):
                 load_asset(state.source,step.params["asset"])
         signature = recipe.signature()
-        key = ImageCache.key([ALGORITHM_VERSION,str(path.absolute()),fingerprint(path),signature,before,proxy])
-        found = cache.get(key) if cache else None
+        key = ImageCache.key([ALGORITHM_VERSION, source_key, signature, before, proxy])
+        # 不让一次性的全幅渲染结果挤走下次调节需要的解码底图。
+        found = cache.get(key) if cache and proxy else None
         if found is not None:
             result = found[0]
-        elif before:
+        elif before or recipe.is_identity():
             result = pixels
         else:
             if not proxy:
                 check_memory(*size)
-            result = render_pixels(pixels,recipe,pixel_scale=min(pixels.shape[1]/size[0],pixels.shape[0]/size[1]),
-                                   asset_loader=lambda ref:load_asset(state.source,ref),cancelled=cancelled)
+            scale = min(pixels.shape[1]/size[0],pixels.shape[0]/size[1])
+            def apply(data, part):
+                return render_pixels(data, part, pixel_scale=scale,
+                                     asset_loader=lambda ref:load_asset(state.source,ref),cancelled=cancelled)
+            # 曲线首先把输入限制到 [0,1]，可以在这里分段。正式结果仍直接使用浮点输入，
+            # 屏幕查表缓存不会回流到配方渲染或导出。
+            if prepare_curve and not proxy:
+                index = next((i for i, s in enumerate(recipe.steps) if s.enabled and s.kind == "curves"), None)
+                if index is not None:
+                    prefix = Recipe(recipe.camera, recipe.steps[:index], recipe.camera_enabled)
+                    if not prefix.is_identity():
+                        pixels = apply(pixels, prefix)
+                    recipe = Recipe(steps=recipe.steps[index:], camera_enabled=False)
+                    prepare_curve(state, prefix, pixels)
+            result = apply(pixels, recipe)
             check_cancelled(cancelled)
-            if cache:
-                cache.put(key,result,size,persist=proxy)
+            if cache and proxy:
+                cache.put(key,result,size,persist=developed is None)
         check_cancelled(cancelled)
         # Revalidate inputs after long processing before publishing any result.
-        _,camera_crop = resolve_input_geometry(state)
+        if resolve_input_geometry(state, developed) != (path, crop) or fingerprint(path) != source_key[2]:
+            raise EditConflict("渲染期间底图或裁切信息已变化")
         return RenderResult(result,size,state.source,str(path),signature,before,
-                            (result.shape[1],result.shape[0]) != size,camera_crop,rgb_histogram(result))
+                            (result.shape[1],result.shape[0]) != size,crop,
+                            rgb_histogram(result) if histogram else None, kind)
 
 
 def rgb_histogram(rgba):

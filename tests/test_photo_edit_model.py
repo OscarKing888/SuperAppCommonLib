@@ -14,11 +14,13 @@ def test_all_adjustments_roundtrip(kind):
 def test_gesture_undo_redo_and_noop():
     history = EditHistory()
     history.begin()
+    assert history.gesture_active
     for value in (1,2,3):
         recipe = deepcopy(history.current)
         recipe.camera["exposure"] = value
         history.update(recipe,commit=False)
     history.commit()
+    assert not history.gesture_active
     assert history.undo().camera["exposure"] == 0
     assert not history.can_undo
     history.update(deepcopy(history.current))

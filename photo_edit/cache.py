@@ -28,12 +28,18 @@ class ImageCache:
     def key(parts):
         return hashlib.sha256(canonical_json(parts).encode("utf-8")).hexdigest()
 
-    def get(self, key):
+    def get_memory(self, key):
+        """交互帧只查内存，拖动期间不访问磁盘。"""
         with self._lock:
             value = self._items.get(key)
             if value is not None:
                 self._items.move_to_end(key)
-                return value
+            return value
+
+    def get(self, key):
+        value = self.get_memory(key)
+        if value is not None:
+            return value
         if self.directory is None or not self.disk_bytes:
             return None
         path = self.directory/(key+".npz")

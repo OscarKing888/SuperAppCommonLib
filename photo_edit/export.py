@@ -14,7 +14,7 @@ from app_common.image_output_paths import ImageOutputOptions, allocate_outputs, 
 from app_common.image_processing_types import check_cancelled
 from .assets import copy_recipe_assets
 from .model import canonical_json
-from .pipeline import render_recipe, resolve_input
+from .pipeline import render_recipe, resolve_input_geometry
 from .storage import EDIT_FIELD, BAKED_FIELD, PhotoEditState
 
 NS = "https://superbirdtools.local/xmp/superpicky/1.0/"
@@ -25,7 +25,7 @@ XMP = "http://ns.adobe.com/xap/1.0/"
 CRS = "http://ns.adobe.com/camera-raw-settings/1.0/"
 
 
-def _prepare(state, staged, width, height, camera_crop=None):
+def _prepare(state, staged, width, height, camera_crop=None, *, input_kind="", developed=None):
     metadata = PhotoMetaDataXMP()
     source_sidecar = metadata.sidecar_path_for(state.source)
     tree = ET.ElementTree(ET.fromstring(read_export_xmp(Path(state.source))))
@@ -47,6 +47,10 @@ def _prepare(state, staged, width, height, camera_crop=None):
         metadata._remove_property(descriptions,key)
     input_record = state.current.to_dict()
     recipe = input_record.pop("recipe")
+    if developed is not None:
+        input_record = dict(mode="camera-raw", **developed.provenance)
+    elif input_kind in ("embedded-jpeg", "raw"):
+        input_record["pixels"] = input_kind
     snapshot = dict(schema=1,baked=True,source=str(Path(state.source).resolve()),sourceFingerprint=state.fingerprint,
                     input=input_record,recipe=recipe,cameraCrop=camera_crop)
     for uri,key,value in ((NS,BAKED_FIELD,canonical_json(snapshot)),(TIFF,"Orientation",1),
@@ -58,7 +62,7 @@ def _prepare(state, staged, width, height, camera_crop=None):
 
 
 def export_recipe(state: PhotoEditState, options: ImageOutputOptions | None = None, *, destination=None,
-                  cache=None, cancelled=None):
+                  cache=None, cancelled=None, developed=None):
     state = PhotoEditState.from_dict(state.source,state.to_dict())
     options = options or ImageOutputOptions()
     validate_output_options(options)
@@ -66,14 +70,15 @@ def export_recipe(state: PhotoEditState, options: ImageOutputOptions | None = No
     allowed = {"tiff":{ ".tif",".tiff"},"jpeg":{ ".jpg",".jpeg"},"png":{ ".png"}}
     if options.format not in allowed or path.suffix.lower() not in allowed[options.format]:
         raise ValueError("成片扩展名与所选输出格式不匹配")
-    result = render_recipe(state,proxy=False,cache=cache,cancelled=cancelled)
+    result = render_recipe(state,proxy=False,cache=cache,cancelled=cancelled,developed=developed,histogram=False)
     check_cancelled(cancelled)
     copy_recipe_assets(state.source,path,state.current.recipe)
     alpha = result.rgba[...,3]
     if np.all(alpha==1):
         alpha = None
     export_pixels(state.source,path,result.rgba[...,:3],alpha,options.format,
-                  prepare_sidecar=lambda staged,w,h:_prepare(state,staged,w,h,result.camera_crop),
-                  cancelled=cancelled,validate_source=lambda:resolve_input(state),
+                  prepare_sidecar=lambda staged,w,h:_prepare(state,staged,w,h,result.camera_crop,
+                                                            input_kind=result.input_kind,developed=developed),
+                  cancelled=cancelled,validate_source=lambda:resolve_input_geometry(state,developed),
                   metadata_writer=partial(copy_output_metadata,strip_edit_settings=True))
     return str(path)

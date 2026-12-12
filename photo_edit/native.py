@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from functools import lru_cache
 import json
+import os
 
 from .brand_luts import BRAND_LUTS, load_brand_lut
 from .catalog import ADJUSTMENT_VARIANTS, camera_defaults, normalize_camera
-from .model import Recipe, canonical_json
+from .model import AdjustmentStep, Recipe, canonical_json
 
 
 class NativeUnavailable(RuntimeError):
@@ -25,40 +26,86 @@ def backend():
     return _native
 
 
+def _native_step(step, asset_loader):
+    if step.kind == "invert":
+        return "Invert"
+    params = dict(step.params)
+    if step.kind == "colorLookup":
+        asset,builtin = params.pop("asset"),params.pop("builtin")
+        lut = None
+        if asset:
+            if asset_loader is None:
+                raise ValueError("需要 LUT 资源加载器")
+            name,data = asset_loader(asset)
+            lut = json.loads(backend().load_lut_json(name,data))
+        elif builtin in BRAND_LUTS:
+            lut = load_brand_lut(builtin)
+        elif builtin:
+            lut = json.loads(backend().load_lut_json("",b"",builtin))
+        params.update(name=lut["name"] if lut else "",lut=lut["lut"] if lut else None,size=lut["size"] if lut else 0)
+    return {ADJUSTMENT_VARIANTS[step.kind]:params}
+
+
 def native_steps(recipe: Recipe, *, asset_loader=None):
-    result = []
+    return [_native_step(step, asset_loader) for step in recipe.steps if step.enabled]
+
+
+@lru_cache(maxsize=2)
+def _builtin_lookup_json(params):
+    # 内置色表随程序发布。复用完整画面已经编码的表，避免首次拖动再序列化数万组三元组。
+    return canonical_json(_native_step(AdjustmentStep("colorLookup", json.loads(params)), None))
+
+
+def _steps_json(recipe, asset_loader, lookup_cache):
+    # 外部色表只在一次交互内复用，正式预览与导出仍重新验证文件。
+    encoded = []
     for step in recipe.steps:
         if not step.enabled:
             continue
-        params = dict(step.params)
-        if step.kind == "invert":
-            result.append("Invert")
+        key = canonical_json(step.params) if step.kind == "colorLookup" else None
+        if key is not None and step.params["builtin"]:
+            encoded.append(_builtin_lookup_json(key))
             continue
-        if step.kind == "colorLookup":
-            asset,builtin = params.pop("asset"),params.pop("builtin")
-            lut = None
-            if asset:
-                if asset_loader is None:
-                    raise ValueError("需要 LUT 资源加载器")
-                name,data = asset_loader(asset)
-                lut = json.loads(backend().load_lut_json(name,data))
-            elif builtin in BRAND_LUTS:
-                lut = load_brand_lut(builtin)
-            elif builtin:
-                lut = json.loads(backend().load_lut_json("",b"",builtin))
-            params.update(name=lut["name"] if lut else "",lut=lut["lut"] if lut else None,size=lut["size"] if lut else 0)
-        result.append({ADJUSTMENT_VARIANTS[step.kind]:params})
-    return result
+        if key is not None and lookup_cache is not None and key in lookup_cache:
+            encoded.append(lookup_cache[key])
+            continue
+        data = canonical_json(_native_step(step, asset_loader))
+        if (key is not None and lookup_cache is not None
+                and sum(map(len, lookup_cache.values())) + len(data) <= 16 * 1024**2):
+            lookup_cache[key] = data
+        encoded.append(data)
+    return "[" + ",".join(encoded) + "]"
 
 
-def render_pixels(pixels, recipe: Recipe, *, pixel_scale=1., asset_loader=None, cancelled=None):
+def render_pixels(pixels, recipe: Recipe, *, pixel_scale=1., asset_loader=None, cancelled=None, lookup_cache=None):
     import numpy as np
     from app_common.image_processing_types import check_cancelled
     recipe = recipe.validated()
     camera = recipe.camera if recipe.camera_enabled else camera_defaults()
-    result = backend().render(np.ascontiguousarray(pixels,dtype=np.float32),canonical_json(camera),
-                            canonical_json(native_steps(recipe,asset_loader=asset_loader)),pixel_scale,
-                            (lambda:check_cancelled(cancelled)) if cancelled else None)
+    render = backend().render
+    source = np.ascontiguousarray(pixels, dtype=np.float32)
+    steps = _steps_json(recipe, asset_loader, lookup_cache)
+    arguments = (canonical_json(camera), steps, pixel_scale,
+                 (lambda:check_cancelled(cancelled)) if cancelled else None)
+    # 只有调色步骤逐像素执行。Camera RAW 的局部明暗、锐化、颗粒等始终保留原始画幅。
+    # 大色表不重复解析，维度或像素数非法仍交给原生接口统一拒绝。
+    workers = min(6, max(1, (os.cpu_count() or 2) // 2))
+    # 可见区内的混合调色耗时也会超过一帧，分片更小。普通小图及直方图避免线程开销。
+    block = 64_000 if lookup_cache is not None else 1_000_000
+    if (source.ndim == 3 and source.shape[2] == 4 and 2 * block <= source.size // 4 <= 64_000_000
+            and workers > 1 and camera == camera_defaults() and recipe.steps and len(steps) <= 65536):
+        from concurrent.futures import ThreadPoolExecutor
+        result = np.empty_like(source)
+        # 对齐 4 行使渐变映射的 Bayer 抖动与全幅坐标一致，每个任务独占一段输出。
+        rows = max(4, (block // source.shape[1]) // 4 * 4)
+        def band(start):
+            check_cancelled(cancelled)
+            target = slice(start, start + rows)
+            result[target] = render(source[target], *arguments)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photo-color") as pool:
+            list(pool.map(band, range(0, len(source), rows)))
+    else:
+        result = render(source, *arguments)
     for start in range(0,result.shape[0],256):
         check_cancelled(cancelled)
         if not np.isfinite(result[start:start+256]).all():

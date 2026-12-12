@@ -99,6 +99,10 @@ class EditHistory:
     def can_redo(self):
         return bool(self._redo)
 
+    @property
+    def gesture_active(self):
+        return self._gesture is not None
+
     def begin(self):
         if self._gesture is None:
             self._gesture = deepcopy(self.current)

@@ -230,6 +230,17 @@ def _nclx_to_srgb(rgb: np.ndarray, nclx: dict) -> np.ndarray:
     return linear_to_srgb(linear)
 
 
+def decode_embedded_jpeg(data: bytes, *, min_long_edge: int, check_size) -> DecodedImage | None:
+    """只采用足够大的相机 JPEG，沿用普通照片的色彩转换和 JPEG 自身的方向。"""
+    from io import BytesIO
+    with Image.open(BytesIO(data)) as image:
+        if image.format != "JPEG" or max(image.size) < min_long_edge or image.mode not in ("RGB", "L"):
+            return None
+        check_size(*image.size)
+        orientation = int(image.getexif().get(274, 1))
+        return _array_to_srgb(orient_pixels(np.asarray(image), orientation), image.info.get("icc_profile"))
+
+
 def decode_image(path: str | Path, *, cancelled=None) -> DecodedImage:
     path = Path(path)
     check_cancelled(cancelled)
