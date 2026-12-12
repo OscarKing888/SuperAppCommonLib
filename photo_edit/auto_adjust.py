@@ -171,31 +171,63 @@ def _natural_levels(rgb, *, backlit):
     return params
 
 
+def _contrast_curve(inputs, low, p10, p90, high, glare):
+    """按直方图的主体宽度和两侧尾部，分配暗部、中灰、高光的反差。"""
+    shadow_x, middle, light_x = inputs
+    spread = p90 - p10
+    # 一侧有成片细节、另一侧很短时，中位数更可能代表大面积背景。
+    # 对称的窄分布（纯天空、噪声）没有这种证据。普通照片随主体变宽平滑退出。
+    tail = (p10 - low) - (high - p90)
+    isolated = np.clip((abs(tail) - .08) / .16, 0., 1.) * np.clip((.25 - spread) / .15, 0., 1.)
+    center = middle + isolated * ((low + high) / 2 - middle)
+    dim = np.clip(.42 - center, 0., .36)
+    bright = np.clip(center - .58, 0., .36)
+
+    # 一般低反差画面加深 S 形。欠曝主要提中灰，仅在确实很暗时同步抬起暗部，
+    # 避免晚霞等低调画面的黑色也跟着发灰。高反差画面仍分别照顾两端。
+    flat = np.clip((.65 - spread) / .35, 0., 1.) * np.clip((spread - .08) / .12, 0., 1.)
+    wide = np.clip((spread - .8) / .12, 0., 1.)
+    lift = dim * (.08 + .44 * np.clip((.25 - center) / .13, 0., 1.))
+    shadow = lift - .16 * bright + .045 * wide
+    mid = .64 * dim - .47 * bright
+    light = .25 * dim * (1 - glare) - .28 * bright - .10 * dim * glare - .035 * wide
+
+    # S 形陡段覆盖小主体，把背景放在斜率较缓的一侧，避免放大天空噪声。
+    # 仅在对应方向还有余量时拉开层次，尤其保护接近饱和的单色通道。
+    contrast = .07 * flat * (1 - isolated)
+    shadow -= contrast * np.clip((p10 - .10) / .16, 0., 1.)
+    light += contrast * np.clip((.90 - p90) / .16, 0., 1.) * (1 - glare)
+    dark_room = isolated * np.clip((low - .10) / .20, 0., 1.)
+    light_room = isolated * np.clip((.90 - high) / .20, 0., 1.) * (1 - glare)
+    # 背景侧两个点常靠得很近，中灰与相邻点一起移动，避免其中一点顶到手动上限。
+    if tail > 0:
+        shadow_x += isolated * (np.clip(low, .13, .25) - shadow_x)
+        shadow -= .04 * dark_room
+        mid += .13 * light_room
+        light += .095 * light_room
+    else:
+        light_x += isolated * (np.clip(high, .75, .87) - light_x)
+        shadow -= .095 * dark_room
+        mid -= .13 * dark_room
+        light += .04 * light_room
+    return ToneCurve.fit((shadow_x, middle, light_x), (shadow, mid, light))
+
+
 def _natural_curve(luma, *, backlit, channel_peak):
     """Correct residual tones once, with visible master-curve control points."""
     params = adjustment_defaults("curves")
-    p10, shadow, middle, light, p90 = np.percentile(luma, [10, 15, 50, 85, 90])
+    # 排除两端各 0.5% 的极值。小图尽量排除 32 个样本，最多到 P10／P90。
+    tail = min(10., max(.5, 100 * 32 / len(luma)))
+    low, p10, shadow, middle, light, p90, high = np.percentile(luma, [tail, 10, 15, 50, 85, 90, 100 - tail])
     # 晚霞等场景中，单个通道可能比亮度先饱和。
     glare = np.clip((channel_peak - .88) / .1, 0., 1.)
     if backlit:
         # 中灰不随天空压低。按暗主体自身的亮度定位提亮点，给水面反光留出层次。
         dark = luma[luma < .3]
         shadow = np.clip(np.median(dark) if dark.size else .15, .13, .23)
-        offsets = (.085, 0., -.025 * glare)
+        curve = ToneCurve.fit((shadow, middle, light), (.085, 0., -.025 * glare))
     else:
-        # 色阶之后仍偏暗/亮才移动中灰。暗片提亮时，亮部已有细节就不再跟着抬升。
-        # 内部反差不足时做轻微 S 形。若大部分像素都在极窄范围（天空等），
-        # 降低增益，避免把平坦背景的噪声当作主体细节。
-        dim = np.clip(.42 - middle, 0., .36)
-        bright = np.clip(middle - .58, 0., .36)
-        spread = p90 - p10
-        flat = np.clip((.55 - spread) / .35, 0., 1.) * np.clip((spread - .08) / .12, 0., 1.)
-        # 高反差照片即使中灰适中，也要分别照顾两端，避免只看中位数时漏调。
-        wide = np.clip((spread - .8) / .12, 0., 1.)
-        offsets = (.52 * dim - .16 * bright - .035 * flat + .045 * wide,
-                   .64 * dim - .47 * bright,
-                   (.25 * dim + .035 * flat) * (1 - glare) - .28 * bright - .10 * dim * glare - .035 * wide)
-    curve = ToneCurve.fit((shadow, middle, light), offsets)
+        curve = _contrast_curve((shadow, middle, light), low, p10, p90, high, glare)
     if any(curve.offsets):
         params["master"] = [dict(input=x, output=y) for x, y in curve.points]
     return params

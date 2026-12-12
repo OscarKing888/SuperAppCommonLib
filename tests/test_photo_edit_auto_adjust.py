@@ -439,6 +439,68 @@ def test_midtone_contrast_ignores_sky_noise_but_reveals_low_contrast_detail():
     assert auto_basic_parameters(ramp(.472, .528), "curves") == adjustment_defaults("curves")
 
 
+@pytest.mark.parametrize("bright_subject", [False, True])
+def test_small_subject_gains_contrast_without_amplifying_flat_background(source, bright_subject):
+    pytest.importorskip("app_common.photo_edit._native")
+    from app_common.photo_edit.tone_curve import ToneCurve
+    # 约 2% 的主体落在 P10～P90 外。亮暗互换后也应保留同样的层次。
+    rgba = ramp(.325, .355)
+    rgba[:, :5, :3] = np.linspace(.09, .30, 5)[None, :, None]
+    if bright_subject:
+        rgba[..., :3] = 1 - rgba[..., :3]
+    Image.fromarray(np.rint(rgba[..., :3] * 255).astype(np.uint8)).save(source)
+    state = RecipeStore().load(source)
+    result = prepare_auto_adjustment(state)
+    assert [s.kind for s in result.recipe.steps] == ["levels", "curves"]
+    levels, curves = result.recipe.steps
+    curve = ToneCurve.from_points([(p["input"], p["output"]) for p in curves.params["master"]])
+    assert curve is not None
+    # 自动曲线不要占满手动调节范围，尤其是背景挤在一起的中灰、高光点。
+    for band, offset in enumerate(curve.offsets):
+        low, high = curve.bounds(band)
+        assert low + 3 <= offset <= high - 3
+    before = render(rgba, levels.params)[0, :, 0]
+    after = render_pixels(rgba, result.recipe)[0, :, 0]
+    if bright_subject:
+        before, after = 1 - before, 1 - after
+    assert .76 < np.median(after[5:]) < .86
+    assert np.ptp(after[5:]) < np.ptp(before[5:])
+    assert after[0] < before[0] and after[4] > before[4]
+    assert np.ptp(after[:5]) > 1.3 * np.ptp(before[:5])
+    assert np.all(np.diff(after) > 0) and 0 < after.min() < after.max() < 1
+    state.current.recipe = result.recipe
+    assert not prepare_auto_adjustment(state).changed
+
+
+def test_isolated_pixels_cannot_trigger_subject_contrast():
+    rgba = ramp(.47, .53)
+    rgba[0, :10, :3] = .04
+    assert auto_basic_parameters(rgba, "curves") == adjustment_defaults("curves")
+
+
+def test_moderate_low_key_scene_lifts_midtones_without_washing_out_blacks():
+    pytest.importorskip("app_common.photo_edit._native")
+    rgba = ramp(0, 1)
+    rgba[..., :3] = np.interp(rgba[..., :3], [0, .15, .5, .9, 1], [.01, .16, .27, .75, .99])
+    step = AdjustmentStep("curves", auto_basic_parameters(rgba, "curves"))
+    before = rgba[0, :, 0]
+    after = render_pixels(rgba, Recipe(steps=[step]))[0, :, 0]
+    assert np.max(np.abs(after[:32] - before[:32])) < .02
+    assert np.median(after) > np.median(before) + .04
+    assert np.abs(after[-26:] - before[-26:]).max() < .04
+
+
+def test_hazy_midtones_with_existing_black_and_white_details_gain_separation():
+    pytest.importorskip("app_common.photo_edit._native")
+    rgba = ramp(.30, .70)
+    rgba[0, :2, :3] = [[.003] * 3, [.997] * 3]
+    step = AdjustmentStep("curves", auto_basic_parameters(rgba, "curves"))
+    after = render_pixels(rgba, Recipe(steps=[step]))[..., 0]
+    assert np.ptp(after[1]) > .50
+    assert abs(np.median(after) - .5) < .01
+    assert 0 < after.min() < after.max() < 1
+
+
 def test_high_contrast_recovers_both_ends_even_when_median_is_balanced():
     rgba = ramp(0, 1)
     rgba[..., :3] = .5 - .5 * np.cos(np.pi * rgba[..., :3])
