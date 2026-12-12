@@ -9,6 +9,7 @@ import numpy as np
 from app_common.image_processing_types import check_cancelled
 from .catalog import ADJUSTMENT_TITLES, adjustment_defaults
 from .model import AdjustmentStep, Recipe
+from .tone_curve import ToneCurve
 
 AUTO_MODES = {"all": "一键自动调节", "tone": "自动色调", "contrast": "自动对比度", "color": "自动颜色"}
 AUTO_BASIC_KINDS = ("brightnessContrast", "levels", "curves", "exposure", "vibrance", "colorBalance")
@@ -139,45 +140,64 @@ def prepare_auto_adjustment(state, mode="all", *, cache=None, cancelled=None):
 def _is_backlit(luma):
     if len(luma) < 32:
         return False
-    p10, middle, p90 = np.percentile(luma, [10, 50, 90])
+    p1, p10, middle, p90 = np.percentile(luma, [1, 10, 50, 90])
     # 大面积亮背景与暗主体并存时，中位数代表天空，不能据此全局压暗。
     # 同时要求明显暗部和稀疏中间调，避免把一般偏亮照片当成逆光场景。
-    return bool(middle > .65 and p10 < .25 and p90 > .8
-                and np.mean((luma >= .3) & (luma <= .65)) < .15)
+    if middle > .65 and p10 < .25 and p90 > .8 and np.mean((luma >= .3) & (luma <= .65)) < .15:
+        return True
+    # 小鸟常只占几个百分点，P10 已落在水面或天空上。要求暗部与背景间有明显断层，
+    # 避免把从暗到亮连续分布的普通高调照片也当作逆光。
+    return bool(middle > .55 and p90 > .8 and p1 < .22 and p10 > .48
+                and np.mean((luma >= .25) & (luma <= .48)) < .04)
 
 
 def _natural_levels(rgb, *, backlit):
     """One shared RGB mapping; automatic contrast must not rebalance channels."""
     params = adjustment_defaults("levels")
-    # 参考 Auto Contrast 的合并直方图／0.1% 裁切思路，保留高位深采样。
-    # 默认最多放大两倍反差，避免把雾气和轻微噪声变成生硬的黑白端点。
+    if backlit:
+        return params
+    # 合并直方图估算最多两倍反差。用每个通道仍有细节的最暗、最亮样本限制
+    # 输入端点，预留舍入和后续曲线的余量，尤其不能把一整片同色羽毛裁到纯白。
     black, white = np.percentile(rgb, [.1, 99.9])
     if white - black < .5:
         black = max(0., min(float((black + white) / 2) - .25, .5))
         white = black + .5
-    if backlit:
-        black, white = 0., max(.98, white)
+    interior = rgb[(rgb > 0) & (rgb < 1)]
+    if not interior.size:
+        return params
+    black = max(0., min(black, interior.min() - .006))
+    white = min(1., max(white, interior.max() + .006))
     params["master"].update(in_black=round(float(black), 3), in_white=round(float(white), 3))
     return params
 
 
-def _natural_curve(luma, *, backlit):
+def _natural_curve(luma, *, backlit, channel_peak):
     """Correct residual tones once, with visible master-curve control points."""
     params = adjustment_defaults("curves")
+    p10, shadow, middle, light, p90 = np.percentile(luma, [10, 15, 50, 85, 90])
+    # 晚霞等场景中，单个通道可能比亮度先饱和。
+    glare = np.clip((channel_peak - .88) / .1, 0., 1.)
     if backlit:
-        # 暗主体与亮背景分离时局部抬暗部，中高光固定；不能按天空的中位数压暗。
-        params["master"][1:1] = [dict(input=.15, output=.23),
-                                  dict(input=.5, output=.5), dict(input=.8, output=.8)]
-        return params
-    middle = float(np.clip(np.median(luma), .01, .99))
-    target = float(np.clip(middle, .35, .65))
-    gamma = float(np.clip(math.log(middle) / math.log(target), .5, 2.))
-    if abs(gamma - 1) < .01:
-        return params
-    # 曝光／亮度保持中性，只用这一条曲线补偿色阶之后的剩余偏差。
-    # 黑白端点固定，避免为了达到目标中位数而进一步裁掉阴影／高光。
-    inputs = [0., .01, .03, .08, .15, .25, .4, .6, .8, 1.]
-    params["master"] = [dict(input=x, output=round(x ** (1 / gamma), 3)) for x in inputs]
+        # 中灰不随天空压低。按暗主体自身的亮度定位提亮点，给水面反光留出层次。
+        dark = luma[luma < .3]
+        shadow = np.clip(np.median(dark) if dark.size else .15, .13, .23)
+        offsets = (.085, 0., -.025 * glare)
+    else:
+        # 色阶之后仍偏暗/亮才移动中灰。暗片提亮时，亮部已有细节就不再跟着抬升。
+        # 内部反差不足时做轻微 S 形。若大部分像素都在极窄范围（天空等），
+        # 降低增益，避免把平坦背景的噪声当作主体细节。
+        dim = np.clip(.42 - middle, 0., .36)
+        bright = np.clip(middle - .58, 0., .36)
+        spread = p90 - p10
+        flat = np.clip((.55 - spread) / .35, 0., 1.) * np.clip((spread - .08) / .12, 0., 1.)
+        # 高反差照片即使中灰适中，也要分别照顾两端，避免只看中位数时漏调。
+        wide = np.clip((spread - .8) / .12, 0., 1.)
+        offsets = (.52 * dim - .16 * bright - .035 * flat + .045 * wide,
+                   .64 * dim - .47 * bright,
+                   (.25 * dim + .035 * flat) * (1 - glare) - .28 * bright - .10 * dim * glare - .035 * wide)
+    curve = ToneCurve.fit((shadow, middle, light), offsets)
+    if any(curve.offsets):
+        params["master"] = [dict(input=x, output=y) for x, y in curve.points]
     return params
 
 
@@ -234,6 +254,8 @@ def auto_basic_parameters(rgba, kind, *, backlit=None, allow_color_balance=True)
     if kind not in AUTO_BASIC_KINDS:
         raise ValueError("不支持自动调节的参数组")
     params = adjustment_defaults(kind)
+    if kind in {"brightnessContrast", "exposure", "vibrance"}:
+        return params
     rgb = _sample_rgb(rgba)
     if len(rgb) < 32 or np.ptp(np.percentile(rgb, [.5, 99.5], axis=0), axis=0).max() < .03:
         return params
@@ -243,7 +265,7 @@ def auto_basic_parameters(rgba, kind, *, backlit=None, allow_color_balance=True)
     if kind == "levels":
         return _natural_levels(rgb, backlit=backlit)
     if kind == "curves":
-        return _natural_curve(luma, backlit=backlit)
+        return _natural_curve(luma, backlit=backlit, channel_peak=np.percentile(rgb.max(axis=1), 98))
     if kind == "colorBalance" and allow_color_balance and not backlit:
         sliders = _neutral_color_balance(rgb)
         if sliders is not None:
