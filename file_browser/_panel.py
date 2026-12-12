@@ -1683,10 +1683,14 @@ class FileListPanel(QWidget):
         self._directory_scan_worker.report_scope_progress.connect(self._on_report_scope_progress)
         self._directory_scan_worker.scan_finished.connect(self._on_directory_scan_finished)
         self._directory_scan_worker.snapshot_ready.connect(self._on_directory_snapshot_ready)
+        self._configure_directory_scan(self._directory_scan_worker)
         self._directory_scan_worker.finished.connect(self._on_directory_scan_thread_finished)
         self._directory_scan_worker.start()
         self._probe_set_phase("directory_scan_running", path=path, elapsed_ms=elapsed_ms(load_t0))
         _log.info("[load_directory] END worker.started")
+
+    def _configure_directory_scan(self, worker: DirectoryScanWorker) -> None:
+        """宿主可在 start 前提供不访问 GUI 的 context_loader 并连接 context_ready。"""
 
     def _stop_directory_scan_worker(self) -> None:
         self._directory_scan_request_id += 1

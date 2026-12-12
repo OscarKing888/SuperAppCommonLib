@@ -61,14 +61,26 @@ def transfer_file_pairs(
     # removed externally. Flush/reserve both identities before reusing its name.
     affected = [path for pair in pairs for path in pair]
     with get_store().file_operation(affected):
-        known = {os.path.normcase(os.path.abspath(source)) for source, _ in pairs}
-        for source, destination in list(pairs):
+        known: dict[str, set[str]] = {}
+        for source, _ in pairs:
             if Path(source).suffix.lower() == ".xmp":
+                path = os.path.abspath(source)
+                known.setdefault(path.casefold(), set()).add(path)
+        for source, destination in list(pairs):
+            # ACR 与 XMP 都是照片的侧车。不能用 ACR 的大小写再次为照片补配 XMP。
+            if Path(source).suffix.lower() in {".xmp", ".acr"}:
                 continue
             sidecar = find_same_stem_xmp_sidecar(source)
-            if sidecar and os.path.normcase(os.path.abspath(sidecar)) not in known:
-                pairs.append((sidecar, str(Path(destination).with_suffix(Path(sidecar).suffix))))
-                known.add(os.path.normcase(os.path.abspath(sidecar)))
+            if not sidecar:
+                continue
+            # macOS 不区分大小写的卷可能用不同拼写找到同一 XMP。只在拼写冲突时
+            # 核实文件身份，区分大小写的卷上仍可同时归档两张不同的照片。
+            path = os.path.abspath(sidecar)
+            aliases = known.setdefault(path.casefold(), set())
+            if path in aliases or any(same_file_path(path, alias) for alias in aliases):
+                continue
+            aliases.add(path)
+            pairs.append((sidecar, str(Path(destination).with_suffix(Path(sidecar).suffix))))
         return _transfer_file_pairs(pairs, action=action, copy_sources=copy_sources, no_replace=no_replace)
 
 

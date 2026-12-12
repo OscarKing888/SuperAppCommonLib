@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -344,6 +345,16 @@ def _server_name_from_safe_id(safe: str) -> str:
     if sys.platform == "win32":
         # Windows Named Pipe 名称长度上限 256，且仅允许部分字符
         name = name[:200].replace("\\", "_")
+    else:
+        # QLocalServer 在临时目录下创建 Unix socket。限制针对整个路径的字节数，
+        # 包括结尾的 NUL；短名称保持不变，确保能连接已经启动的旧版本。
+        core, _, _ = _load_qt_modules()
+        directory = core.QDir.tempPath()
+        limit = 108 if sys.platform.startswith("linux") else 104
+        if len(os.fsencode(os.path.join(directory, name))) >= limit:
+            name = "sv-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
+            if len(os.fsencode(os.path.join(directory, name))) >= limit:
+                name = os.path.join("/tmp", name)
     return name
 
 
@@ -1049,22 +1060,13 @@ class SingleInstanceReceiver:
             conn.deleteLater()
 
     def stop(self) -> None:
+        # close() 只清理本实例成功监听的端点。启动失败的第二实例不能删除首实例的 socket。
         for server in self._servers:
             try:
                 server.close()
             except Exception:
                 pass
         self._servers = []
-        _, QtNetwork, _ = _load_qt_modules(need_network=True)
-        if QtNetwork is None:
-            return
-        QLocalServer = QtNetwork.QLocalServer
-        for name in self._names:
-            try:
-                removed = bool(QLocalServer.removeServer(name))
-                _log.info("receiver stopped; name=%s removed=%s", name, removed)
-            except Exception:
-                pass
 
 
 def send_file_list_to_running_app(

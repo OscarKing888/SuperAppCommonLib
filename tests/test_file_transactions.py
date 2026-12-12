@@ -4,6 +4,41 @@ import pytest
 from app_common import file_transactions as tx
 
 
+def test_acr_does_not_schedule_a_second_xmp_for_the_same_photo(tmp_path, monkeypatch):
+    from app_common.exif_io import xmp_sidecar
+
+    photo, acr, xmp = (tmp_path / name for name in ("白鹭.ARW", "白鹭.AcR", "白鹭.xmp"))
+    for path in (photo, acr, xmp):
+        path.write_bytes(path.suffix.encode())
+    lookups = []
+    find = xmp_sidecar.find_same_stem_xmp_sidecar
+
+    def lookup(path):
+        lookups.append(path)
+        return find(path)
+
+    monkeypatch.setattr(xmp_sidecar, "find_same_stem_xmp_sidecar", lookup)
+    dest = tmp_path / "入册"
+    tx.transfer_file_pairs([(str(p), str(dest / p.name)) for p in (photo, acr)],
+                           action="copy", no_replace=True)
+    assert str(photo) in lookups and str(acr) not in lookups
+    for path in (photo, acr, xmp):
+        assert (dest / path.name).read_bytes() == path.read_bytes()
+
+
+@pytest.mark.parametrize("action", ["copy", "cut"])
+def test_explicit_mixed_case_xmp_is_published_only_once(tmp_path, action):
+    photo, xmp = tmp_path / "白鹭_DSC1.ARW", tmp_path / "白鹭_dsc1.XMP"
+    dest = tmp_path / "入册"
+    photo.write_bytes(b"raw")
+    xmp.write_text("中文标签", encoding="utf-8")
+    tx.transfer_file_pairs([(str(p), str(dest / p.name)) for p in (photo, xmp)],
+                           action=action, no_replace=True)
+    assert sorted(p.name for p in dest.iterdir()) == sorted([photo.name, xmp.name])
+    assert (dest / xmp.name).read_text(encoding="utf-8") == "中文标签"
+    assert photo.exists() == xmp.exists() == (action == "copy")
+
+
 def test_mixed_move_and_copy_keeps_source_sidecar(tmp_path):
     photo, sidecar = tmp_path / "bird.jpg", tmp_path / "bird.xmp"
     photo.write_bytes(b"photo")

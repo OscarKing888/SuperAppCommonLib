@@ -149,6 +149,7 @@ class DirectoryScanWorker(QThread):
     scan_progress = pyqtSignal(str, int, int, str)  # (path, found_files, scanned_dirs, current_dir)
     report_scope_progress = pyqtSignal(str, int, int, str)  # (path, processed, total, report_root)
     snapshot_ready = pyqtSignal(str, object)
+    context_ready = pyqtSignal(str, object)
 
     def __init__(
         self,
@@ -173,6 +174,7 @@ class DirectoryScanWorker(QThread):
         self._snapshot_cache = snapshot_cache
         self._use_cached_snapshot = use_cached_snapshot
         self._discover_report_root = discover_report_root
+        self.context_loader = None
 
     def run(self) -> None:
         snapshot_generation = self._snapshot_cache.generation() if self._snapshot_cache is not None else None
@@ -184,6 +186,15 @@ class DirectoryScanWorker(QThread):
             )
             if snapshot is not None and not self.isInterruptionRequested():
                 self.snapshot_ready.emit(self._path, snapshot)
+        # 先交付已有的目录快照，再在本次扫描线程中读取宿主的目录配置。
+        if self.context_loader is not None and not self.isInterruptionRequested():
+            try:
+                context = self.context_loader(self._path)
+            except Exception:
+                _log.exception("读取目录配置失败 path=%r", self._path)
+                context = None
+            if not self.isInterruptionRequested():
+                self.context_ready.emit(self._path, context)
         if self.isInterruptionRequested():
             return
         if self._discover_report_root and self._use_report_db:

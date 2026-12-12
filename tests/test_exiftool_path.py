@@ -56,7 +56,9 @@ def test_bundled_windows_exiftool_has_matching_perl_library() -> None:
         perl = shutil.which("perl")
         if not perl:
             pytest.skip("Perl unavailable for bundled ExifTool library smoke test")
-        command = [perl, str(script), "-ver"]
+        # 先加载宿主 Perl 的 File::Glob，避免 macOS 尝试加载 Windows 的 Glob.dll。
+        # 仍直接运行随包脚本，它会优先加载同目录下的 Image::ExifTool。
+        command = [perl, "-MFile::Glob", str(script), "-config", "", "-ver"]
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "13.49"

@@ -5,14 +5,16 @@ import json
 import time
 from uuid import uuid4
 
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWidgets import QApplication
 from PyQt6.QtNetwork import QLocalSocket
 
 from app_common.send_to_app.receive import SingleInstanceReceiver
 
+_APP = QApplication.instance() or QApplication([])
+
 
 def test_chunked_receive_progress_precedes_import_completion() -> None:
-    app = QCoreApplication.instance() or QCoreApplication([])
+    app = _APP
     events = []
     completion = []
     paths = []
@@ -54,3 +56,21 @@ def test_chunked_receive_progress_precedes_import_completion() -> None:
     finally:
         socket.abort()
         receiver.stop()
+
+
+def test_long_unicode_endpoint_survives_a_second_instance_stopping():
+    app_id = "长名称" * 38 + uuid4().hex
+    first = SingleInstanceReceiver(app_id, lambda *_: None)
+    second = SingleInstanceReceiver(app_id, lambda *_: None)
+    assert first._names == second._names
+    socket = QLocalSocket()
+    try:
+        assert first.start()
+        assert not second.start()
+        second.stop()
+        socket.connectToServer(first._names[0])
+        assert socket.waitForConnected(1000)
+    finally:
+        socket.abort()
+        second.stop()
+        first.stop()
