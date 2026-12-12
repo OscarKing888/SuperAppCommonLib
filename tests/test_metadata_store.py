@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -145,6 +146,112 @@ def test_failed_sync_keeps_edit_and_retry_information(store, tmp_path, monkeypat
     monkeypatch.setattr(PhotoMetaDataXMP, "write", original)
     assert store.flush_paths([path])
     assert PhotoMetaDataXMP().read(path)["Title"] == "仍须保存"
+
+
+def _packet_missing_last_bracket():
+    return """<?xpacket begin='\ufeff' id='W5M0MpCehiHzreSzNTczkc9d'?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">白鹭</rdf:li></rdf:Alt></dc:title>
+   <dc:subject><rdf:Bag><rdf:li>旧标签</rdf:li></rdf:Bag></dc:subject>
+  </rdf:Description>
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"
+    xmlns:p="https://superbirdtools.local/xmp/superpicky/1.0/">
+   <p:photo_edit>{"name":"原来的配方"}</p:photo_edit>
+  </rdf:Description>
+  <rdf:Description rdf:about="other.jpg" xmlns:extra="urn:extra" extra:note="保留"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end='w'?""".encode()
+
+
+@pytest.mark.parametrize("subjects", [False, True])
+def test_sync_complete_rdf_missing_only_xpacket_terminator(store, tmp_path, subjects):
+    from app_common.exif_io.export_xmp import merge_export_xmp
+    path = photo(tmp_path, "白鹭.ARW")
+    sidecar = Path(path).with_suffix(".XMP")
+    original = _packet_missing_last_bracket()
+    sidecar.write_bytes(original)
+    metadata = PhotoMetaDataXMP()
+    assert metadata.read(path)["Title"] == "白鹭"
+    assert metadata.read_json_field(path, "photo_edit") == {"name": "原来的配方"}
+    assert "白鹭" in merge_export_xmp(b"", original, source=Path(path)).decode()
+    assert sidecar.read_bytes() == original
+    store.submit_edit(path, {"XMP-superpicky:shooting_location": "中文拍摄地"},
+                      subject_states={"新标签": True} if subjects else None).result(3)
+    assert store.flush_paths([path])
+    assert not store.pending_status()
+    assert Path(path).read_bytes() == b"original photo"
+    root = ET.parse(sidecar).getroot()
+    assert root.find(".//*[@{urn:extra}note='保留']") is not None
+    record = metadata.read(path)
+    assert (record["Title"], record["rating"], record["shooting_location"]) == ("白鹭", 2, "中文拍摄地")
+    assert metadata.read_json_field(path, "photo_edit") == {"name": "原来的配方"}
+    assert metadata.read_subjects(path, strict=True) == (["旧标签", "新标签"] if subjects else ["旧标签"])
+
+
+def test_xpacket_fix_waits_for_successful_publish(store, tmp_path, monkeypatch):
+    path = photo(tmp_path)
+    sidecar = Path(path).with_suffix(".xmp")
+    original = _packet_missing_last_bracket().replace(b"end='w'", b'end="w"')
+    sidecar.write_bytes(original)
+    store.submit_edit(path, {"rating": 4}).result(3)
+    with monkeypatch.context() as patch:
+        patch.setattr(PhotoMetaDataXMP, "_write_tree_atomic", lambda *_: False)
+        assert not store.flush_paths([path])
+    assert sidecar.read_bytes() == original
+    assert store.pending_edits(path)["fields"]["XMP-xmp:Rating"] == 4
+    assert store.flush_paths([path])
+    assert PhotoMetaDataXMP().read(path)["rating"] == 4
+
+
+def test_recipe_update_uses_original_bytes_for_conflict_check(store, tmp_path):
+    path = photo(tmp_path)
+    sidecar = Path(path).with_suffix(".xmp")
+    sidecar.write_bytes(_packet_missing_last_bracket())
+    metadata = PhotoMetaDataXMP()
+    metadata.update_json_field(path, "photo_edit", lambda current: {**current, "rating": 4})
+    assert metadata.read_json_field(path, "photo_edit") == {"name": "原来的配方", "rating": 4}
+    assert metadata.read(path)["Title"] == "白鹭"
+
+
+@pytest.mark.parametrize("footer", [b"<?xpacket end='r'?", b"<?xpacket end='w'", b"<?unknown?"])
+def test_other_incomplete_footers_remain_untouched(store, tmp_path, footer):
+    path = photo(tmp_path)
+    sidecar = Path(path).with_suffix(".xmp")
+    original = _packet_missing_last_bracket().replace(b"<?xpacket end='w'?", footer)
+    sidecar.write_bytes(original)
+    with pytest.raises(ET.ParseError):
+        PhotoMetaDataXMP().update_json_field(path, "photo_edit", lambda _: {})
+    assert sidecar.read_bytes() == original
+
+
+@pytest.mark.parametrize("subjects", [False, True])
+def test_damaged_body_keeps_original_and_edit_until_external_repair(store, tmp_path, subjects):
+    path = photo(tmp_path)
+    sidecar = Path(path).with_suffix(".xmp")
+    packet = _packet_missing_last_bracket()
+    damaged = packet.replace(b"</dc:title>", b"")
+    sidecar.write_bytes(damaged)
+    store.submit_edit(path, {"XMP-superpicky:shooting_location": "杭州"},
+                      subject_states={"新标签": True} if subjects else None).result(3)
+    for _ in range(2):
+        assert not store.flush_paths([path])
+    assert sidecar.read_bytes() == damaged
+    status, = store.pending_status()
+    assert status["attempts"] == 2
+    assert "XML" in status["error"] and "行" in status["error"] and sidecar.name in status["error"]
+    assert store.pending_edits(path)["fields"]["XMP-superpicky:shooting_location"] == "杭州"
+    assert [c["kind"] for c in store.changes_since(0)["changes"]].count("failed") == 1
+    sidecar.write_bytes(b"<broken>")
+    assert not store.flush_paths([path])
+    assert [c["kind"] for c in store.changes_since(0)["changes"]].count("failed") == 2
+    sidecar.write_bytes(packet + b">")
+    assert store.flush_paths([path])
+    assert not store.pending_status()
+    record = PhotoMetaDataXMP().read(path)
+    assert (record["Title"], record["shooting_location"]) == ("白鹭", "杭州")
 
 
 def test_new_revision_is_not_acknowledged_by_older_sync(store, tmp_path, monkeypatch):

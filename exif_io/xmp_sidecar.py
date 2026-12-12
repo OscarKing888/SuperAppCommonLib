@@ -410,6 +410,24 @@ def _extract_text_value(element) -> str | None:
     return None
 
 
+def complete_xmp_packet(content: bytes) -> bytes:
+    """只在内存补齐可写 XMP 包末尾缺失的单个 >，不猜测或丢弃正文。"""
+    if not content.endswith((b"<?xpacket end='w'?", b'<?xpacket end="w"?')):
+        return content
+    if not content.startswith(b"<?xpacket begin="):
+        return content
+    # 必须是完整根节点之后的结束指令。仍由 XML 解析器核验整个正文，
+    # 包括所有命名空间、嵌套标签和 RDF，损坏时由调用方沿用原来的失败策略。
+    body, _, _ = content.rpartition(b"<?xpacket end=")
+    if not body.rstrip().endswith(b"</x:xmpmeta>"):
+        return content
+    candidate = content + b">"
+    root = ET.fromstring(candidate)
+    if root.tag != "{adobe:ns:meta/}xmpmeta" or root.find(f"{{{_RDF_NS}}}RDF") is None:
+        return content
+    return candidate
+
+
 def read_xmp_file(xmp_path: str, *, image_path: str | None = None) -> list[tuple[str, str, str]]:
     """读取一个 XMP 文件，解析所有元数据标签。"""
     try:
@@ -417,7 +435,7 @@ def read_xmp_file(xmp_path: str, *, image_path: str | None = None) -> list[tuple
             content = stream.read()
         # Release the Windows handle before allocating/parsing the XML tree.
         # Readers must not prolong a file move or atomic replacement for CPU work.
-        root = ET.fromstring(content)
+        root = ET.fromstring(complete_xmp_packet(content))
     except Exception:
         return []
 

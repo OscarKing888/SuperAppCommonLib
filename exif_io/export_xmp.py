@@ -8,7 +8,7 @@ from xml.dom import Node, minidom
 from xml.etree import ElementTree as ET
 from xml.parsers.expat import ExpatError
 
-from app_common.exif_io.xmp_sidecar import _photo_descriptions
+from app_common.exif_io.xmp_sidecar import _photo_descriptions, complete_xmp_packet
 
 _RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
 _XMLNS = 'http://www.w3.org/2000/xmlns/'
@@ -101,6 +101,7 @@ def merge_export_xmp(embedded: bytes, sidecar: bytes, *, source: Path) -> bytes:
     embedded = embedded.strip() or _EMPTY
     sidecar = sidecar.strip() or _EMPTY
     try:
+        sidecar = complete_xmp_packet(sidecar)
         with minidom.parseString(embedded) as base, minidom.parseString(sidecar) as edits:
             base_rdf, base_descriptions = _descriptions(base)
             _, edit_descriptions = _descriptions(edits)

@@ -110,6 +110,21 @@ def test_rejected_assignments_preserve_original_photo_and_sidecar(photo, existin
     assert sidecar.exists() is existing
 
 
+def test_generic_write_stages_completed_packet_and_preserves_old_fields(photo) -> None:
+    sidecar = _existing_sidecar(photo)
+    xml = sidecar.read_bytes().split(b"?>", 1)[1]
+    original = (b"<?xpacket begin='\xef\xbb\xbf' id='W5M0MpCehiHzreSzNTczkc9d'?>" + xml
+                + b"<?xpacket end='w'?")
+    sidecar.write_bytes(original)
+    metadata = PhotoMetaDataXMP()
+    assert not metadata.write(str(photo), {"EXIF:ISO": "not-an-ISO-number"})
+    assert sidecar.read_bytes() == original
+    assert metadata.write(str(photo), {"EXIF:ISO": "800", "description": "新备注"})
+    record = metadata.read(str(photo))
+    assert (record["Title"], record["Description"]) == ("原来鸟名", "新备注")
+    assert "保留未知字段" in sidecar.read_text(encoding="utf-8")
+
+
 def test_generic_write_keeps_corrupt_existing_sidecar(photo) -> None:
     sidecar = photo.with_suffix(".xmp")
     original = "<损坏XMP".encode("utf-8")

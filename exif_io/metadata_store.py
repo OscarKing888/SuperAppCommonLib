@@ -20,6 +20,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 
 from app_common.log import get_logger
 from app_common.perf_probe import elapsed_ms, perf_counter, perf_log
@@ -1103,17 +1104,22 @@ class MetadataStore:
                 return True
             source, revision, text, subject_text = row
             fields, states = json.loads(text), json.loads(subject_text)
+            writer = PhotoMetaDataXMP()
             try:
                 conflict = self._call(lambda conn: conn.execute("SELECT conflicts FROM identity_conflicts WHERE resource=?", (resource,)).fetchone())
                 if conflict:
                     raise ValueError("同一照片存在无法确定先后顺序的旧路径编辑，请重新编辑这些字段：" + ", ".join(json.loads(conflict[0])))
                 if not Path(source).is_file():
                     raise FileNotFoundError(f"找不到照片原文件：{source}")
-                writer = PhotoMetaDataXMP()
                 if states:
                     current = fields["XMP-dc:Subject"] if "XMP-dc:Subject" in fields else writer.read_subjects(source, strict=True)
                     fields["XMP-dc:Subject"] = apply_fields({"XMP-dc:Subject": current}, {}, states)["XMP-dc:Subject"]
                 if not writer.write(source, fields):
+                    # 旧写入接口只返回布尔值。仅在失败时检查原侧车，避免把
+                    # XML 损坏和写入权限问题都显示成同一个笼统错误。
+                    sidecar = writer.sidecar_path_for(source)
+                    if sidecar.is_file():
+                        writer.read_sidecar_root(sidecar)
                     raise OSError(f"XMP 同步失败，编辑仍保存在本地：{source}")
                 def acknowledge(conn):
                     conn.execute("UPDATE resources SET synced_revision=max(synced_revision,?) WHERE resource=?", (revision, resource))
@@ -1155,14 +1161,27 @@ class MetadataStore:
                 return True
             except Exception as exc:
                 message = str(exc)
+                if isinstance(exc, ET.ParseError) and hasattr(exc, "position"):
+                    line, column = exc.position
+                    sidecar = writer.sidecar_path_for(source)
+                    message = (f"XMP 的 XML 格式错误（第 {line} 行，第 {column + 1} 列），"
+                               f"原文件未覆盖，编辑仍保存在本地：{sidecar}")
+
                 def failed(conn):
-                    attempts = (conn.execute("SELECT attempts FROM outbox WHERE resource=? AND revision=?", (resource, revision)).fetchone() or (-1,))[0]
-                    if attempts >= 0:
-                        conn.execute("UPDATE outbox SET attempts=attempts+1,next_attempt=?,error=? WHERE resource=? AND revision=?",
-                                     (time.time() + min(60, 2 ** min(attempts, 6)), message, resource, revision))
-                        self._change(conn, source, resource, "failed")
-                self._call(failed, write=True)
-                _log.warning("[metadata.store] sidecar pending path=%r revision=%s error=%s", source, revision, message)
+                    row = conn.execute("SELECT attempts,error FROM outbox WHERE resource=? AND revision=?",
+                                       (resource, revision)).fetchone()
+                    if row is None:
+                        return False
+                    attempts, previous = row
+                    conn.execute("UPDATE outbox SET attempts=attempts+1,next_attempt=?,error=? WHERE resource=? AND revision=?",
+                                 (time.time() + min(60, 2 ** min(attempts, 6)), message, resource, revision))
+                    # 同一版编辑仍然退避重试，只有首次失败或原因变化才通知浏览器。
+                    if attempts and previous == message:
+                        return False
+                    self._change(conn, source, resource, "failed")
+                    return True
+                if self._call(failed, write=True):
+                    _log.warning("[metadata.store] sidecar pending path=%r revision=%s error=%s", source, revision, message)
                 return False
 
         finally:

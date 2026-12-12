@@ -25,7 +25,6 @@ import json
 import math
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -35,7 +34,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from .xmp_sidecar import _photo_descriptions, _extract_text_value
+from .xmp_sidecar import _photo_descriptions, _extract_text_value, complete_xmp_packet
 
 
 from .sidecar_lock import xmp_sidecar_write_lock
@@ -457,6 +456,11 @@ class PhotoMetaDataXMP(PhotoMetaData):
 
     SUBJECT_KEYS = _XMP_SUBJECT_KEYS
 
+    @staticmethod
+    def read_sidecar_root(sidecar: Path) -> ET.Element:
+        """严格解析已有侧车，保留读取及 XML 错误供同步队列诊断。"""
+        return ET.fromstring(complete_xmp_packet(read_shared_bytes(sidecar)))
+
     def sidecar_path_for(self, path: str) -> Path:
         """Return only the strict same-stem sidecar or its default write path."""
         path = cached_path(path)
@@ -498,7 +502,7 @@ class PhotoMetaDataXMP(PhotoMetaData):
             return None
         if sidecar.stat().st_size > 64 * 1024 * 1024:
             raise ValueError("XMP sidecar exceeds the structured metadata read limit")
-        tree = ET.ElementTree(ET.fromstring(read_shared_bytes(sidecar)))
+        tree = ET.ElementTree(self.read_sidecar_root(sidecar))
         return self._structured_field_value(tree, path, sidecar, tag)
 
     @_serialized_xmp_write
@@ -516,7 +520,8 @@ class PhotoMetaDataXMP(PhotoMetaData):
         original = sidecar.read_bytes() if sidecar.exists() else None
         if original is not None and len(original) > 64 * 1024 * 1024:
             raise ValueError("XMP sidecar exceeds the structured metadata read limit")
-        tree = ET.ElementTree(ET.fromstring(original)) if original is not None else self._new_xmp_tree()
+        tree = (ET.ElementTree(ET.fromstring(complete_xmp_packet(original)))
+                if original is not None else self._new_xmp_tree())
         current = self._structured_field_value(tree, path, sidecar, tag)
         replacement = update(current)
         text = "" if replacement is None else json.dumps(replacement, ensure_ascii=False, sort_keys=True,
@@ -691,9 +696,6 @@ class PhotoMetaDataXMP(PhotoMetaData):
                 return False
             sidecar_path = self.sidecar_path_for(path)
             exists = sidecar_path.is_file()
-            existing_tree = self._load_or_create_xmp_tree(sidecar_path) if exists else None
-            if exists and existing_tree is None:
-                return False
             sidecar_path.parent.mkdir(parents=True, exist_ok=True)
             fd, staged_name = tempfile.mkstemp(
                 prefix=f".{sidecar_path.name}.", suffix=".xmp", dir=str(sidecar_path.parent),
@@ -701,13 +703,18 @@ class PhotoMetaDataXMP(PhotoMetaData):
             os.close(fd)
             staged_path = Path(staged_name)
             if exists:
-                shutil.copy2(sidecar_path, staged_path)
+                # 校验和交给 ExifTool 的必须是同一份字节，只改暂存副本。
+                packet = complete_xmp_packet(read_shared_bytes(sidecar_path))
+                existing_tree = ET.ElementTree(ET.fromstring(packet))
                 # ExifTool rejects the whole file on a lang-alt item that wraps
                 # another container; repair only the staged copy it edits.
                 repaired = self._flatten_nested_lang_alt(existing_tree.getroot())
                 repaired |= self._deduplicate_photo_scalars(existing_tree.getroot(), path)
                 if repaired:
+                    self._register_xmp_namespaces()
                     existing_tree.write(staged_path, encoding="utf-8", xml_declaration=True)
+                else:
+                    staged_path.write_bytes(packet)
             else:
                 staged_path.unlink()  # ExifTool -o requires a new output path.
                 # First convert camera metadata to XMP, then apply the user's
@@ -801,7 +808,7 @@ class PhotoMetaDataXMP(PhotoMetaData):
         path = resolve_path(path, refresh=True)[1]
         sidecar_path = self.sidecar_path_for(path)
         try:
-            root = ET.fromstring(read_shared_bytes(sidecar_path))
+            root = self.read_sidecar_root(sidecar_path)
         except FileNotFoundError:
             return []
         except Exception:
@@ -1421,7 +1428,7 @@ class PhotoMetaDataXMP(PhotoMetaData):
         return True
 
     @staticmethod
-    def _new_xmp_tree() -> ET.ElementTree:
+    def _register_xmp_namespaces() -> None:
         ET.register_namespace("x", _XMP_META_NS)
         ET.register_namespace("rdf", _RDF_NS)
         ET.register_namespace("dc", _DC_NS)
@@ -1432,6 +1439,10 @@ class PhotoMetaDataXMP(PhotoMetaData):
         ET.register_namespace("aux", _AUX_NS)
         ET.register_namespace("photoshop", _PHOTOSHOP_NS)
         ET.register_namespace("superpicky", _SUPERPICKY_NS)
+
+    @classmethod
+    def _new_xmp_tree(cls) -> ET.ElementTree:
+        cls._register_xmp_namespaces()
         root = ET.Element(f"{{{_XMP_META_NS}}}xmpmeta")
         rdf = ET.SubElement(root, f"{{{_RDF_NS}}}RDF")
         ET.SubElement(rdf, _RDF_DESCRIPTION_TAG, {_RDF_ABOUT_ATTR: ""})
@@ -1439,20 +1450,11 @@ class PhotoMetaDataXMP(PhotoMetaData):
 
     @classmethod
     def _load_or_create_xmp_tree(cls, sidecar_path: Path) -> ET.ElementTree | None:
-        ET.register_namespace("x", _XMP_META_NS)
-        ET.register_namespace("rdf", _RDF_NS)
-        ET.register_namespace("dc", _DC_NS)
-        ET.register_namespace("xmp", _XMP_NS)
-        ET.register_namespace("xmpDM", _XMP_DM_NS)
-        ET.register_namespace("exif", _EXIF_NS)
-        ET.register_namespace("tiff", _TIFF_NS)
-        ET.register_namespace("aux", _AUX_NS)
-        ET.register_namespace("photoshop", _PHOTOSHOP_NS)
-        ET.register_namespace("superpicky", _SUPERPICKY_NS)
         if not sidecar_path.exists():
             return cls._new_xmp_tree()
+        cls._register_xmp_namespaces()
         try:
-            return ET.parse(sidecar_path)
+            return ET.ElementTree(cls.read_sidecar_root(sidecar_path))
         except ET.ParseError:
             return None
 
