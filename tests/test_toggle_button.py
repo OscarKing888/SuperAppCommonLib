@@ -77,6 +77,40 @@ def test_exclusive_tools_keep_native_selection_semantics():
     assert second.isChecked()
 
 
+@pytest.mark.parametrize("dark", [True, False])
+def test_unchecked_text_remains_legible_on_hover_and_disabled(dark):
+    original = _APP.palette()
+    palette = QPalette(original)
+    role = QPalette.ColorRole
+    palette.setColor(role.Button, QColor('#353535' if dark else '#f0f0f0'))
+    palette.setColor(role.ButtonText, QColor('#dcdcdc' if dark else '#202124'))
+    palette.setColor(role.Mid, QColor('#464646' if dark else '#c8c8c8'))
+    # 自定义深色主题可能仍保留系统的浅色 Midlight。
+    palette.setColor(role.Midlight, QColor('#cacaca'))
+    palette.setColor(QPalette.ColorGroup.Disabled, role.ButtonText, QColor('#8c8c8c'))
+    _APP.setPalette(palette)
+    button = ToggleToolButton('显示 RAW')
+    try:
+        button.resize(button.sizeHint())
+        button.show()
+        _APP.processEvents()
+        for enabled in (True, False):
+            button.setEnabled(enabled)
+            button.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, enabled)
+            image = button.grab().toImage()
+            bg = image.pixelColor(6, 6)
+            group = QPalette.ColorGroup.Active if enabled else QPalette.ColorGroup.Disabled
+            fg = palette.color(group, role.ButtonText)
+            assert abs(bg.lightness() - fg.lightness()) > 60
+            assert any(image.pixel(x, y) == fg.rgb()
+                       for y in range(image.height() // 4, 3 * image.height() // 4)
+                       for x in range(image.width() // 4, 3 * image.width() // 4))
+    finally:
+        button.close()
+        button.deleteLater()
+        _APP.setPalette(original)
+
+
 def test_live_theme_change_keeps_icon_and_background_in_same_palette():
     from app_common.preview_toolbar import iconize
     original = _APP.palette()

@@ -3,7 +3,7 @@ import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QIcon, QImage, QPalette, QPixmap
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QStyleFactory, QWidget
+from PyQt6.QtWidgets import QApplication, QStyleFactory, QToolButton, QWidget
 
 from app_common.sidebar_tabs import SidebarTabWidget
 
@@ -70,4 +70,70 @@ def test_native_style_renders_horizontal_selected_tab_and_switches_pages(style, 
         tabs.deleteLater()
         _APP.processEvents()
         _APP.setStyle(old_style)
+        _APP.setPalette(old_palette)
+
+
+@pytest.mark.parametrize('style', QStyleFactory.keys())
+def test_overflow_arrows_have_separate_click_targets_and_reach_both_ends(style):
+    previous = _APP.style().objectName()
+    _APP.setStyle(style)
+    tabs = SidebarTabWidget()
+    try:
+        font = tabs.font()
+        font.setPixelSize(22)
+        tabs.setFont(font)
+        for i in range(10):
+            tabs.addTab(QWidget(), f'保护等级徽章{i}')
+        tabs.resize(460, 260)
+        tabs.show()
+        _APP.processEvents()
+        bar = tabs.tabBar()
+        up, down = sorted((w for w in bar.findChildren(QToolButton) if w.isVisible()), key=lambda w: w.y())
+        # Qt 将两个原生按钮的边框共用一个像素，箭头和可点击的内部不能重叠。
+        assert up.geometry().bottom() <= down.geometry().top()
+        for button, target in ((down, tabs.count() - 1), (up, 0)):
+            for _ in range(tabs.count()):
+                if not button.isEnabled():
+                    break
+                assert bar.childAt(button.geometry().center()) is button
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                _APP.processEvents()
+            rect = bar.tabRect(target)
+            assert 0 <= rect.top() and rect.bottom() < up.y()
+            QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=rect.center())
+            assert tabs.currentIndex() == target
+        tabs.setTabEnabled(1, False)
+        tabs.setTabVisible(2, False)
+        bar.setFocus()
+        QTest.keyClick(bar, Qt.Key.Key_Down)
+        assert tabs.currentIndex() == 3
+        QTest.keyClick(bar, Qt.Key.Key_Up)
+        assert tabs.currentIndex() == 0
+    finally:
+        tabs.close()
+        tabs.deleteLater()
+        _APP.setStyle(previous)
+
+
+def test_live_palette_change_updates_navigation_and_open_page():
+    old_palette = _APP.palette()
+    tabs = SidebarTabWidget()
+    tabs.addTab(QWidget(), '设置')
+    page = QWidget()
+    tabs.addTab(page, '编辑')
+    tabs.setCurrentWidget(page)
+    tabs.show()
+    _APP.processEvents()
+    try:
+        palette = QPalette(old_palette)
+        palette.setColor(QPalette.ColorRole.WindowText, QColor('#467294'))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor('#a7451e'))
+        _APP.setPalette(palette)
+        _APP.processEvents()
+        assert tabs.tabBar().palette().highlight() == palette.highlight()
+        assert page.palette().windowText() == palette.windowText()
+        assert tabs.currentWidget() is page
+    finally:
+        tabs.close()
+        tabs.deleteLater()
         _APP.setPalette(old_palette)

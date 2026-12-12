@@ -4,11 +4,11 @@ from __future__ import annotations
 
 try:
     from PyQt6.QtCore import QPoint, QRect, Qt, pyqtSignal
-    from PyQt6.QtGui import QColor, QPainter, QPen, QPolygon
+    from PyQt6.QtGui import QPainter, QPen, QPolygon
     from PyQt6.QtWidgets import QApplication, QSplitter, QSplitterHandle
 except ImportError:
     from PyQt5.QtCore import QPoint, QRect, Qt, pyqtSignal  # type: ignore[no-reattr]
-    from PyQt5.QtGui import QColor, QPainter, QPen, QPolygon  # type: ignore[no-reattr]
+    from PyQt5.QtGui import QPainter, QPen, QPolygon  # type: ignore[no-reattr]
     from PyQt5.QtWidgets import QApplication, QSplitter, QSplitterHandle  # type: ignore[no-reattr]
 
 try:
@@ -139,9 +139,11 @@ class TriangleToggleSplitterHandle(QSplitterHandle):
             painter.setRenderHint(_PainterAntialiasing, True)
             hover = self._pressed or self._toggle_button_hovered()
             button_rect = self._toggle_button_rect()
+            color = self.palette().windowText().color()
             if not button_rect.isEmpty():
-                painter.fillRect(button_rect, QColor(255, 255, 255, 30 if hover else 10))
-            color = QColor(220, 225, 230, 230 if hover else 168)
+                color.setAlpha(30 if hover else 10)
+                painter.fillRect(button_rect, color)
+            color.setAlpha(230 if hover else 180)
             painter.setPen(QPen(color, 0))
             painter.setBrush(color)
             painter.drawPolygon(self._triangle_polygon())
@@ -250,7 +252,7 @@ class TriangleToggleSplitterHandle(QSplitterHandle):
             return
         action = "展开" if splitter.is_panel_collapsed(index) else "折叠"
         side = splitter.target_panel_side_for_handle(self)
-        side_text = "右侧" if side in ("right", "bottom") else "左侧"
+        side_text = {"left": "左侧", "right": "右侧", "top": "上方", "bottom": "下方"}[side]
         self.setToolTip(f"{action}{side_text}面板")
 
 
@@ -331,12 +333,24 @@ class TriangleToggleSplitter(QSplitter):
         index = self.target_panel_index_for_handle(handle)
         if index < 0:
             return
-        changed = False
-        if self.is_panel_collapsed(index):
-            changed = self._expand_panel(index)
+        sizes = self.sizes()
+        # 优先和手柄另一侧的可见栏交换空间。不能把空间交给已收起的栏，也不能收起最后一栏。
+        step = 1 if self._handle_index(handle) > index else -1
+        target = self._visible_neighbour(sizes, index, step)
+        if target is None:
+            return
+        updated = list(sizes)
+        if sizes[index] <= 1:
+            width = self._restore_extent(index, target, sizes)
+            updated[index] = width
+            updated[target] = max(2, sizes[target] - width)
         else:
-            changed = self._collapse_panel(index)
-        if changed:
+            updated[index] = 0
+            updated[target] += sizes[index]
+        self.setSizes(updated)
+        if self.sizes() != sizes:
+            if not updated[index]:
+                self._toggle_restore_sizes[index] = sizes
             self._refresh_handles()
             self.stateChanged.emit()
 
@@ -402,36 +416,32 @@ class TriangleToggleSplitter(QSplitter):
             sizes.append(max(0, number))
         return sizes
 
-    def _collapse_panel(self, index: int) -> bool:
-        sizes = self.sizes()
-        if not (0 <= index < len(sizes)) or sizes[index] <= 1:
-            return False
-        self._toggle_restore_sizes[index] = list(sizes)
-        collapsed_width = sizes[index]
-        sizes[index] = 0
-        target = index + 1 if index + 1 < len(sizes) else index - 1
-        if 0 <= target < len(sizes):
-            sizes[target] += collapsed_width
-        self.setSizes(sizes)
-        return True
+    @staticmethod
+    def _visible_neighbour(sizes: list[int], index: int, step: int) -> int | None:
+        for direction in (step, -step):
+            other = index + direction
+            while 0 <= other < len(sizes):
+                if sizes[other] > 1:
+                    return other
+                other += direction
+        return None
 
-    def _expand_panel(self, index: int) -> bool:
-        restore_sizes = self._toggle_restore_sizes.get(index)
-        if restore_sizes and len(restore_sizes) == self.count() and restore_sizes[index] > 1:
-            self.setSizes(restore_sizes)
-            return True
-
-        sizes = self.sizes()
-        if not (0 <= index < len(sizes)):
-            return False
-        target = index + 1 if index + 1 < len(sizes) else index - 1
-        width = self._fallback_expand_size(index)
-        if 0 <= target < len(sizes):
-            width = min(width, max(1, sizes[target] - 80))
-            sizes[target] = max(1, sizes[target] - width)
-        sizes[index] = max(1, width)
-        self.setSizes(sizes)
-        return True
+    def _restore_extent(self, index: int, target: int, sizes: list[int]) -> int:
+        saved = self._toggle_restore_sizes.get(index)
+        if saved and len(saved) == len(sizes):
+            # 连续收起同侧多栏时，扣除已经重新展开的宽度，保留另一侧的手动调整。
+            outer = range(index) if target > index else range(index + 1, len(sizes))
+            delta = sum(saved[i] - sizes[i] for i in outer if (saved[i] <= 1) != (sizes[i] <= 1))
+            extent = max(2, saved[index] + delta)
+        else:
+            extent = self._fallback_expand_size(index)
+        # 收起后可能又拖窄了相邻栏。空间不足时在两栏之间分配，避免 Qt 按比例压缩整排。
+        neighbour = self.widget(target)
+        minimum = neighbour.minimumSizeHint().expandedTo(neighbour.minimumSize())
+        reserve = max(2, minimum.width() if self.orientation() == _Horizontal else minimum.height())
+        if not saved or extent + reserve > sizes[target]:
+            reserve = max(reserve, min(80, sizes[target] // 2))
+        return min(extent, max(2, sizes[target] - reserve))
 
     def _fallback_expand_size(self, index: int) -> int:
         widget = self.widget(index)

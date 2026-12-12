@@ -72,6 +72,25 @@ def _sort_header(panel: FileListPanel, column: int, order=_DESCENDING) -> None:
     panel._tree_widget.header().setSortIndicator(column, order)
 
 
+def test_delayed_row_restore_keeps_user_horizontal_scroll(panel, tmp_path):
+    names = [f'照片-{index:02d}.jpg' for index in range(40)]
+    _load(panel, tmp_path, names, [{} for _ in names])
+    panel.resize(580, 380)
+    panel.show()
+    _APP.processEvents()
+    view = panel._tree_widget
+    scroll = view.horizontalScrollBar()
+    scroll.setValue(scroll.maximum())
+    offset = scroll.value()
+    assert offset > 0
+    last = view.model().index(len(names) - 1, 0)
+    current = view.currentIndex()
+    panel._scroll_path_into_view(panel._tree_path_from_index(last), update_current=False)
+    assert scroll.value() == offset
+    assert 0 <= view.visualRect(last).center().y() < view.viewport().height()
+    assert view.currentIndex() == current
+
+
 @pytest.mark.parametrize("thumbnails_already_built", [False, True])
 @pytest.mark.parametrize(
     ("column", "metadata", "expected_indices"),

@@ -29,20 +29,19 @@ QToolButton:checked:disabled {
 }
 """
 
+# 未选中文字沿用对应状态的 ButtonText。自定义深色主题的 Midlight 可能仍是系统浅灰。
 TOGGLE_BUTTON_STYLE = """
 QToolButton {
     background-color: palette(button);
-    color: palette(button-text);
     border: 1px solid palette(mid);
     border-radius: 4px;
     padding: 4px 6px;
 }
-QToolButton:hover:!checked { background-color: palette(midlight); border-color: #579de6; }
-QToolButton:pressed:!checked { background-color: palette(mid); }
+QToolButton:hover:!checked:enabled { background-color: palette(mid); border-color: #579de6; }
+QToolButton:pressed:!checked:enabled { background-color: palette(dark); }
 QToolButton:focus { border: 1px dashed #579de6; }
 QToolButton:disabled {
     background-color: palette(button);
-    color: palette(mid);
     border-color: palette(mid);
 }
 """ + TOGGLE_CHECKED_STYLE

@@ -200,7 +200,11 @@ def zoom_menu(combo):
     button.menu().addAction(action)
     def sync(*_):
         button.setToolTip('缩放比例：' + combo.currentText())
-    combo.currentTextChanged.connect(sync)
+    # 视口会屏蔽组合框信号来同步缩放。只读编辑框仍会收到实际显示文本的变化。
+    if combo.lineEdit() is not None:
+        combo.lineEdit().textChanged.connect(sync)
+    else:
+        combo.currentTextChanged.connect(sync)
     combo.activated.connect(lambda _index: button.menu().close())
     sync()
     return button
@@ -252,9 +256,8 @@ class ViewportOverlayTools(QWidget):
             layout = QHBoxLayout(container)
             layout.addWidget(QLabel('遮罩透明度'))
             layout.addWidget(self.alpha)
-            value_label = QLabel(str(self.alpha.value()))
-            self.alpha.valueChanged.connect(lambda value: value_label.setText(str(value)))
-            layout.addWidget(value_label)
+            self._alpha_value_label = QLabel()
+            layout.addWidget(self._alpha_value_label)
             action = QWidgetAction(menu)
             action.setDefaultWidget(container)
             menu.addAction(action)
@@ -279,6 +282,9 @@ class ViewportOverlayTools(QWidget):
         self.sync()
 
     def sync(self):
+        # A/B 视口恢复工作区时会屏蔽滑块信号，数字和菜单统一从控件当前值刷新。
+        if self.alpha is not None:
+            self._alpha_value_label.setText(str(self.alpha.value()))
         self.grid_menu.sync()
         self.grid_button.setChecked(self.grid.currentData() != "none")
         label = self.grid.currentText().removeprefix('构图线：')

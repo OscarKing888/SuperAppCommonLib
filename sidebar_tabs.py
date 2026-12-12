@@ -4,11 +4,11 @@
 try:
     from PyQt6.QtCore import QRect, QSize, Qt
     from PyQt6.QtGui import QIcon, QPainter, QPalette, QPen
-    from PyQt6.QtWidgets import QTabBar, QTabWidget, QStyle, QStyleOptionTab
+    from PyQt6.QtWidgets import QApplication, QTabBar, QTabWidget, QStyle, QStyleFactory, QStyleOptionTab, QToolButton
 except ImportError:  # pragma: no cover - PyQt5 fallback
     from PyQt5.QtCore import QRect, QSize, Qt
     from PyQt5.QtGui import QIcon, QPainter, QPalette, QPen
-    from PyQt5.QtWidgets import QTabBar, QTabWidget, QStyle, QStyleOptionTab
+    from PyQt5.QtWidgets import QApplication, QTabBar, QTabWidget, QStyle, QStyleFactory, QStyleOptionTab, QToolButton
 
 
 class SidebarTabBar(QTabBar):
@@ -18,14 +18,39 @@ class SidebarTabBar(QTabBar):
         super().__init__(parent)
         self.setExpanding(False)
         self.setMouseTracking(True)
+        # Qt 把 scroller 的宽度平分给两个纵向箭头，空间不足时按钮会互相遮挡。
+        self.setUsesScrollButtons(True)
+        self.setStyleSheet("QTabBar::scroller { width: 48px; }")
+        # macOS 原生样式不绘制竖向滚动箭头，仅给这两个原生按钮使用 Fusion。
+        scroll_style = QStyleFactory.create("Fusion")
+        if scroll_style is not None:
+            scroll_style.setParent(self)
+            for button in self.findChildren(QToolButton):
+                button.setStyle(scroll_style)
 
     def tabSizeHint(self, index):
         icon_width = self.iconSize().width() + 8 if not self.tabIcon(index).isNull() else 0
-        return QSize(max(132, self.fontMetrics().horizontalAdvance(self.tabText(index)) + icon_width + 28),
+        return QSize(max(132, self.fontMetrics().horizontalAdvance(self.tabText(index)) + icon_width + 30),
                      max(40, self.fontMetrics().height() + 20, self.iconSize().height() + 16))
 
     def minimumTabSizeHint(self, index):
         return self.tabSizeHint(index)
+
+    def keyPressEvent(self, event):
+        # 原生 QTabBar 竖排时仍只响应左右键，补上与页面排列方向一致的上下键。
+        keys = getattr(Qt, "Key", Qt)
+        if (event.key() in (keys.Key_Up, keys.Key_Down)
+                and event.modifiers() == getattr(Qt, "KeyboardModifier", Qt).NoModifier):
+            step = 1 if event.key() == keys.Key_Down else -1
+            index = self.currentIndex() + step
+            while 0 <= index < self.count():
+                if self.isTabVisible(index) and self.isTabEnabled(index):
+                    self.setCurrentIndex(index)
+                    break
+                index += step
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -88,3 +113,8 @@ class SidebarTabWidget(QTabWidget):
         self.setTabBar(SidebarTabBar(self))
         self.setTabPosition(getattr(QTabWidget, "TabPosition", QTabWidget).West)
         self.setIconSize(QSize(20, 20))
+        QApplication.instance().paletteChanged.connect(self._on_application_palette_changed)
+
+    def _on_application_palette_changed(self, palette):
+        # 局部样式表会缓存导航和页面的调色板，换肤时原地更新，保留页面和输入。
+        self.setStyleSheet(self.styleSheet())

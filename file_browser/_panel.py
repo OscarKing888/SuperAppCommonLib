@@ -2299,7 +2299,12 @@ class FileListPanel(QWidget):
             bar = self._tree_widget.verticalScrollBar()
             before = bar.value() if bar is not None else None
             rect_before = self._tree_widget.visualRect(idx)
+            # 延迟补定位只负责让目标行可见。scrollTo 第 0 列会把用户刚查看的右侧列拉回去。
+            horizontal = self._tree_widget.horizontalScrollBar()
+            offset = horizontal.value() if not update_current else None
             self._tree_widget.scrollTo(idx, _PositionAtCenter)
+            if offset is not None:
+                horizontal.setValue(offset)
             rect_after = self._tree_widget.visualRect(idx)
             after = bar.value() if bar is not None else None
             self._record_selection_scroll_debug(

@@ -77,14 +77,23 @@ class _FilterPopup(QFrame):
         self.results.clicked.connect(self.choose)
         self.results.activated.connect(self.choose)
         source = combo.model()
-        for signal in (source.modelReset, source.rowsInserted, source.rowsRemoved, source.dataChanged,
-                       source.layoutChanged):
-            signal.connect(self.select_current)
-        combo.currentIndexChanged.connect(self.select_current)
+        source.modelReset.connect(self.select_current)
+        for signal in (source.rowsInserted, source.rowsRemoved, source.dataChanged,
+                       source.layoutChanged, combo.currentIndexChanged):
+            signal.connect(self._refresh_results)
         self.select_current()
 
     def set_query(self, text: str) -> None:
         self.proxy.set_query(text)
+        self.select_current()
+
+    def _refresh_results(self) -> None:
+        # 列表视图会跟踪仍然有效的索引。后台增补选项时不能把键盘高亮跳回已提交值。
+        current = self.results.currentIndex()
+        if (self.results.hasFocus() and current.isValid()
+                and current.flags() & Qt.ItemFlag.ItemIsEnabled
+                and current.flags() & Qt.ItemFlag.ItemIsSelectable):
+            return
         self.select_current()
 
     def select_current(self) -> None:

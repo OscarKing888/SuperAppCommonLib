@@ -187,3 +187,24 @@ def test_large_popup_samples_width_and_follows_live_model(controls, monkeypatch)
     assert popup.results.model().rowCount() == 1 and not popup.empty.isVisible()
     QTest.keyClick(search, Qt.Key.Key_Return)
     assert combo.currentData() == "external"
+
+
+def test_keyboard_highlight_survives_live_results_until_enter(controls):
+    _host, combo, _other = controls
+    search = open_with_mouse(combo)
+    search.setText('auto')
+    QTest.keyClick(search, Qt.Key.Key_Down)
+    view = combo._filter_popup_list
+    QTest.keyClick(view, Qt.Key.Key_Down)
+    assert view.currentIndex().data() == 'ISO 感光度'
+    # 后台补充候选和更新显示名时，回车仍应提交用户指到的那一项。
+    combo.addItem('焦距', ('auto', 'focal'))
+    assert view.currentIndex().data() == 'ISO 感光度'
+    combo.setItemText(2, '鸟种中文名')
+    assert combo.currentIndex() == 0
+    # 在当前项前插入行会改变组合框的行号，但已提交值和待选项都应保留。
+    combo.insertItem(0, '光圈', ('auto', 'aperture'))
+    assert combo.currentData() == ('auto', 'capture_time')
+    assert view.currentIndex().data() == 'ISO 感光度'
+    QTest.keyClick(view, Qt.Key.Key_Return)
+    assert combo.currentData() == ('auto', 'iso')

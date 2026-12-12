@@ -1,7 +1,8 @@
 """图标菜单保持原生选项语义，恢复状态不触发业务回调。"""
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QApplication, QComboBox
+from PyQt6.QtWidgets import QApplication, QComboBox, QLabel
+from app_common.preview_canvas import configure_preview_scale_preset_combo, sync_preview_scale_preset_combo
 from app_common.preview_toolbar import ViewportOverlayTools, iconize, zoom_menu
 from app_common.toggle_button import ToggleToolButton
 
@@ -18,6 +19,9 @@ def test_restore_and_radio_menus_are_independent_and_silent():
         assert not events
         assert a.grid_button.isChecked() and not b.grid_button.isChecked()
         assert a.alpha.value() == 87 and b.alpha.value() == 160
+        for tools in (a, b):
+            labels = tools.crop.menu().actions()[0].defaultWidget().findChildren(QLabel)
+            assert str(tools.alpha.value()) in [label.text() for label in labels]
         menu = a.grid_button.menu()
         menu.aboutToShow.emit()
         actions = [action for action in menu.actions() if action.isCheckable()]
@@ -42,6 +46,21 @@ def test_zoom_menu_preserves_selection_and_tooltip():
         assert button.menu().actions()[0].defaultWidget() is combo
     finally:
         button.close()
+
+
+def test_zoom_tooltip_follows_silent_preset_and_free_zoom():
+    combo = QComboBox()
+    configure_preview_scale_preset_combo(combo)
+    button = zoom_menu(combo)
+    events = []
+    combo.currentTextChanged.connect(events.append)
+    try:
+        for percent in (100, 77.7, None, 50):
+            sync_preview_scale_preset_combo(combo, percent)
+            assert button.toolTip() == '缩放比例：' + combo.currentText()
+        assert not events
+    finally:
+        button.deleteLater()
 
 
 def test_icons_render_at_high_dpi_and_empty_requests_are_safe():

@@ -6,7 +6,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QFormLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QSizePolicy, QStyleFactory, QVBoxLayout, QWidget,
 )
 
@@ -56,6 +56,62 @@ def test_keyboard_toggle_keeps_input_enabled_state_and_signal_count():
     finally:
         section.close()
         section.deleteLater()
+
+
+def test_live_palette_change_includes_header_and_folded_content_without_changing_draft():
+    old_palette = _APP.palette()
+    section = CollapsibleSection('参数')
+    edit = QLineEdit('未提交的输入')
+    QVBoxLayout(section.body).addWidget(edit)
+    section.show()
+    _APP.processEvents()
+    section.set_expanded(False)
+    changes = []
+    edit.textChanged.connect(changes.append)
+    section.toggled.connect(changes.append)
+    try:
+        for color in ('#222222', '#eeeeee'):
+            palette = QPalette(old_palette)
+            palette.setColor(QPalette.ColorRole.WindowText, QColor(color))
+            palette.setColor(QPalette.ColorRole.Text, QColor(color))
+            _APP.setPalette(palette)
+            _APP.processEvents()
+            assert section.header_button.palette().windowText() == palette.windowText()
+            assert edit.palette().text() == palette.text()
+            assert not section.is_expanded() and not edit.isVisible()
+            assert edit.text() == '未提交的输入'
+            assert not changes
+    finally:
+        section.close()
+        section.deleteLater()
+        _APP.setPalette(old_palette)
+
+
+def test_collapsed_section_in_a_narrow_row_keeps_a_readable_title():
+    host = QWidget()
+    row = QHBoxLayout(host)
+    section = CollapsibleSection('安全区组')
+    section.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+    section.body.setMinimumWidth(150)
+    row.addWidget(section)
+    form = QWidget()
+    form.setMinimumWidth(380)
+    row.addWidget(form, 1)
+    host.resize(420, 180)
+    host.show()
+    try:
+        _APP.processEvents()
+        section.set_expanded(False)
+        host.resize(420, 180)
+        _APP.processEvents()
+        header = section.header_button
+        assert header.width() >= header.sizeHint().width()
+        section.setTitle('很长的配置分组名称' * 8)
+        _APP.processEvents()
+        assert header.minimumSizeHint().width() < header.sizeHint().width()
+    finally:
+        host.close()
+        host.deleteLater()
 
 
 def test_nested_stretched_sections_release_height_and_restore_policy():

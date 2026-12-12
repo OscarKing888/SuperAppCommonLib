@@ -5,11 +5,11 @@ from __future__ import annotations
 try:
     from PyQt6.QtCore import QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
     from PyQt6.QtGui import QPainter, QPalette, QPolygonF
-    from PyQt6.QtWidgets import QFrame, QScrollArea, QSizePolicy, QStyle, QStyleOptionFocusRect, QToolButton, QVBoxLayout, QWidget
+    from PyQt6.QtWidgets import QApplication, QFrame, QScrollArea, QSizePolicy, QStyle, QStyleOptionFocusRect, QToolButton, QVBoxLayout, QWidget
 except ImportError:  # pragma: no cover - PyQt5 fallback
     from PyQt5.QtCore import QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
     from PyQt5.QtGui import QPainter, QPalette, QPolygonF
-    from PyQt5.QtWidgets import QFrame, QScrollArea, QSizePolicy, QStyle, QStyleOptionFocusRect, QToolButton, QVBoxLayout, QWidget
+    from PyQt5.QtWidgets import QApplication, QFrame, QScrollArea, QSizePolicy, QStyle, QStyleOptionFocusRect, QToolButton, QVBoxLayout, QWidget
 
 _Policy = getattr(QSizePolicy, "Policy", QSizePolicy)
 _Role = getattr(QPalette, "ColorRole", QPalette)
@@ -83,7 +83,10 @@ class _DisclosureButton(QToolButton):
         return QSize(metrics.horizontalAdvance(self.text()) + 36, max(28, metrics.height() + 10))
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(36, self.sizeHint().height())
+        # 横向并排时，正文收起后仍为短标题留出文字空间，长标题继续按可用宽度省略。
+        hint = self.sizeHint()
+        hint.setWidth(min(hint.width(), 36 + 4 * self.fontMetrics().height()))
+        return hint
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -161,6 +164,11 @@ class CollapsibleSection(QFrame):
         root.addWidget(self.content_frame)
         self.set_content_widget(QWidget())
         self._apply_expanded_size_policy(self._expanded)
+        QApplication.instance().paletteChanged.connect(self._on_application_palette_changed)
+
+    def _on_application_palette_changed(self, palette) -> None:
+        # 标题和折叠中的正文也需要重新解析局部样式，避免文字沿用旧主题。
+        self.setStyleSheet(self.styleSheet())
 
     def paintEvent(self, event) -> None:
         # QSS 的 palette() 会缓存颜色；实时绘制避免换肤后标题和正文颜色不一致。
