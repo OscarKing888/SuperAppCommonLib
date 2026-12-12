@@ -81,7 +81,11 @@ def asset_path(source: str | Path, reference: dict) -> Path:
 def import_lut(source: str | Path, filename: str | Path) -> dict:
     if not Path(source).is_file():
         raise FileNotFoundError(source)
-    parsed = json.loads(backend().load_lut_json(str(filename),read_lut_bytes(filename)))
+    data = read_lut_bytes(filename)
+    if Path(filename).suffix.lower() == ".cube":
+        from .brand_luts import checked_cube_data
+        data = checked_cube_data(data)
+    parsed = json.loads(backend().load_lut_json(str(filename), data))
     data = parsed["cube"].encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
     reference = {"sha256":digest,"path":f"{ASSET_DIRECTORY}/{digest}.cube"}

@@ -1,6 +1,10 @@
 """显影后的 SDR sRGB 图像使用的品牌风格预设。"""
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from io import BytesIO
 import json
+import math
+import os
 from pathlib import Path
 
 
@@ -27,10 +31,48 @@ def brand_lut_path(key):
     return Path(__file__).with_name(collection) / f"{key}.cube"
 
 
+def checked_cube_data(data):
+    """原生解析器会跳过无法解析的列。导入前先防止坏数据被当作另一张有效色表。"""
+    data = data.removeprefix(b"\xef\xbb\xbf")
+    headers = set()
+    for number, line in enumerate(BytesIO(data), start=1):
+        parts = line.partition(b"#")[0].split()
+        if not parts:
+            continue
+        key = parts[0]
+        if key[:1] in b"0123456789+.-":
+            if len(parts) != 3:
+                raise ValueError(f"第 {number} 行需要三个 RGB 数值")
+            continue
+        if key not in (b"LUT_3D_SIZE", b"LUT_1D_SIZE", b"DOMAIN_MIN", b"DOMAIN_MAX",
+                       b"LUT_3D_INPUT_RANGE", b"LUT_1D_INPUT_RANGE"):
+            continue
+        if key in headers:
+            raise ValueError(f"第 {number} 行重复声明 {key.decode()}")
+        headers.add(key)
+        if key.endswith(b"_SIZE"):
+            if len(parts) != 2 or not parts[1].isdigit():
+                raise ValueError(f"第 {number} 行 LUT 尺寸无效")
+            continue
+        expected = 2 if key.endswith(b"_RANGE") else 3
+        try:
+            limits = [float(v) for v in parts[1:]]
+        except ValueError as exc:
+            raise ValueError(f"第 {number} 行 LUT 输入范围无效") from exc
+        if len(limits) != expected or b"_" in b"".join(parts[1:]) or not all(map(math.isfinite, limits)):
+            raise ValueError(f"第 {number} 行 LUT 输入范围无效")
+    if {b"LUT_1D_SIZE", b"LUT_3D_SIZE"} <= headers:
+        raise ValueError("请使用单独的 3D 或 1D 色表，暂不支持组合 LUT")
+    if ((b"LUT_1D_INPUT_RANGE" in headers and b"LUT_3D_SIZE" in headers) or
+            (b"LUT_3D_INPUT_RANGE" in headers and b"LUT_1D_SIZE" in headers)):
+        raise ValueError("LUT 输入范围与色表维度不一致")
+    return data
+
+
 def _parse_brand_lut(filename, data):
     from .native import backend
 
-    parsed = json.loads(backend().load_lut_json(filename, data.removeprefix(b"\xef\xbb\xbf")))
+    parsed = json.loads(backend().load_lut_json(filename, checked_cube_data(data)))
     return {field: parsed[field] for field in ("name", "size", "lut")}
 
 
@@ -79,12 +121,25 @@ def apply_brand_lut(pixels, key, *, cancelled=None):
     height, width = pixels.shape[:2]
     output = np.empty((height, width, 3), dtype=np.uint16)
     rows = max(1, 1_048_576 // width)
-    rgba = np.ones((min(rows, height), width, 4), dtype=np.float32)
-    for start in range(0, height, rows):
-        check_cancelled(cancelled)
-        band = pixels[start:start + rows]
-        tile = rgba[:len(band)]
-        np.divide(band, np.float32(65535), out=tile[..., :3])
-        rendered = backend().render(tile, camera, adjustments, 1.0)
-        output[start:start + rows] = np.rint(rendered[..., :3] * 65535)
+    workers = max(1, min(4, os.cpu_count() or 1, height // rows))
+    render = backend().render
+
+    def render_bands(index):
+        # LUT 逐点采样，无须重叠边缘。每个线程复用自己的输入缓冲，直接写入互不重叠的行。
+        rgba = np.ones((min(rows, height), width, 4), dtype=np.float32)
+        for start in range(index * rows, height, workers * rows):
+            check_cancelled(cancelled)
+            band = pixels[start:start + rows]
+            tile = rgba[:len(band)]
+            np.divide(band, np.float32(65535), out=tile[..., :3])
+            rendered = render(tile, camera, adjustments, 1.0)
+            rgb = rendered[..., :3]
+            np.multiply(rgb, np.float32(65535), out=rgb)
+            np.rint(rgb, out=output[start:start + rows], casting="unsafe")
+
+    if workers == 1:
+        render_bands(0)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(render_bands, range(workers)))
     return output

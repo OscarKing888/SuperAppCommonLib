@@ -50,6 +50,11 @@ def test_library_survives_source_removal_and_distinguishes_names(library):
     ("错.txt", SWAP, ".cube"),
     ("不完整.cube", SWAP[:-6], "entries"),
     ("范围.cube", b"DOMAIN_MAX 2 2 2\n" + SWAP, "domain"),
+    ("范围损坏.cube", b"LUT_3D_INPUT_RANGE 0 invalid\n" + SWAP, "输入范围"),
+    ("维度不符.cube", b"LUT_1D_INPUT_RANGE 0 1\n" + SWAP, "维度"),
+    ("重复尺寸.cube", b"LUT_3D_SIZE 3\n" + SWAP, "重复声明"),
+    ("组合.cube", b"LUT_1D_SIZE 2\n" + SWAP, "组合 LUT"),
+    ("错列.cube", SWAP.replace(b"0 1 0", b"0 bad 1 0"), "RGB"),
     ("空.cube", b"", "LUT_3D_SIZE"),
 ])
 def test_invalid_cube_never_publishes_a_preset(library, name, data, error):
@@ -58,6 +63,21 @@ def test_invalid_cube_never_publishes_a_preset(library, name, data, error):
     with pytest.raises(ValueError, match=error):
         local_luts.import_local_lut(source)
     assert local_luts.local_lut_labels() == {} and not local_luts.library_path().exists()
+
+
+def test_color_lookup_import_uses_the_same_cube_checks(library):
+    from app_common.photo_edit.assets import ASSET_DIRECTORY, import_lut
+
+    photo = library / "原片.png"
+    photo.touch()
+    source = library / "人像.CUBE"
+    source.write_bytes(SWAP.replace(b"0 1 0", b"0 bad 1 0"))
+    with pytest.raises(ValueError, match="RGB"):
+        import_lut(photo, source)
+    assert not (library / ASSET_DIRECTORY).exists()
+    source.write_bytes(b"\xef\xbb\xbfLUT_1D_SIZE 2\n0 0 0\n1 1 1\n")
+    reference = import_lut(photo, source)
+    assert (library / reference["path"]).is_file()
 
 
 def test_damaged_copy_is_detected_and_reimport_repairs_it(library):

@@ -63,3 +63,12 @@ def test_banded_render_can_cancel_before_publishing():
 def test_rgb16_master_rejects_float_pixels():
     with pytest.raises(ValueError, match="16 位"):
         brand_luts.apply_brand_lut(np.ones((2, 3, 3), dtype=np.float32), "bird_n")
+
+
+def test_parallel_tiles_match_serial_including_last_short_band(monkeypatch):
+    pytest.importorskip("app_common.photo_edit._native")
+    pixels = np.random.default_rng(51).integers(0, 65536, (1025, 2048, 3), dtype=np.uint16)
+    monkeypatch.setattr(brand_luts.os, "cpu_count", lambda: 1)
+    expected = brand_luts.apply_brand_lut(pixels, "fuji-astia-100f")
+    monkeypatch.setattr(brand_luts.os, "cpu_count", lambda: 4)
+    np.testing.assert_array_equal(brand_luts.apply_brand_lut(pixels, "fuji-astia-100f"), expected)
