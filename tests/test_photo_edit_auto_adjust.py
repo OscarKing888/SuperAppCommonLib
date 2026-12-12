@@ -490,6 +490,45 @@ def test_moderate_low_key_scene_lifts_midtones_without_washing_out_blacks():
     assert np.abs(after[-26:] - before[-26:]).max() < .04
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_colorful_sky_with_full_tonal_range_keeps_its_hues(source, reverse):
+    pytest.importorskip("app_common.photo_edit._native")
+    # 暗建筑和云层占比高，直方图中位数偏暗，天空已有充分的亮度和颜色层次。
+    colors = np.array([[0, 0, 0], [23, 19, 18], [89, 59, 41], [158, 100, 43],
+                       [255, 189, 66], [255, 242, 217]], dtype=np.uint8)
+    if reverse:
+        colors = colors[:, ::-1]  # 冷色画面同样要保护，不能用全局减绿来修补。
+    row = np.repeat(colors, [1, 11, 42, 22, 21, 3], axis=0)
+    Image.fromarray(np.tile(row[None, :, :], (40, 1, 1))).save(source)
+    state = RecipeStore().load(source)
+    result = prepare_auto_adjustment(state)
+    assert not result.changed and result.recipe.is_identity()
+    # 旧版自动曲线应能重算回中性，不叠加反向校色步骤。
+    old = AdjustmentStep("curves", {"master": [
+        dict(input=x, output=y) for x, y in [(0, 0), (.25, .26), (.38, .49), (.76, .74), (1, 1)]
+    ]}, id="auto-basic-old")
+    state.current.recipe.steps = [old]
+    result = prepare_auto_adjustment(state)
+    assert result.changed and result.recipe.is_identity()
+    assert [step.id for step in result.recipe.steps] == [old.id]
+    state.current.recipe = result.recipe
+    assert not prepare_auto_adjustment(state).changed
+
+
+def test_dark_colored_subject_still_lifts_with_bounded_hue_change():
+    pytest.importorskip("app_common.photo_edit._native")
+    rgba = ramp(.05, .39)
+    rgba[..., :3] *= [1, .65, .26]
+    step = AdjustmentStep("curves", auto_basic_parameters(rgba, "curves"))
+    output = render_pixels(rgba, Recipe(steps=[step]))
+    # 橙色在红到黄之间，直接从渲染后的通道比测色相。
+    def hue(pixels):
+        red, green, blue = pixels[0, :, :3].T
+        return 60 * (green - blue) / (red - blue)
+    assert np.median(output[..., 1] - rgba[..., 1]) > .025
+    assert np.percentile(np.abs(hue(output) - hue(rgba)), 90) < 3.1
+
+
 def test_hazy_midtones_with_existing_black_and_white_details_gain_separation():
     pytest.importorskip("app_common.photo_edit._native")
     rgba = ramp(.30, .70)

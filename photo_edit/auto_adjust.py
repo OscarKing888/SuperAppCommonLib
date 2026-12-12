@@ -9,7 +9,7 @@ import numpy as np
 from app_common.image_processing_types import check_cancelled
 from .catalog import ADJUSTMENT_TITLES, adjustment_defaults
 from .model import AdjustmentStep, Recipe
-from .tone_curve import ToneCurve
+from .tone_curve import ToneCurve, spline_samples
 
 AUTO_MODES = {"all": "一键自动调节", "tone": "自动色调", "contrast": "自动对比度", "color": "自动颜色"}
 AUTO_BASIC_KINDS = ("brightnessContrast", "levels", "curves", "exposure", "vibrance", "colorBalance")
@@ -213,13 +213,45 @@ def _contrast_curve(inputs, low, p10, p90, high, glare):
     return ToneCurve.fit((shadow_x, middle, light_x), (shadow, mid, light))
 
 
-def _natural_curve(luma, *, backlit, channel_peak):
+def _protect_hues(curve, rgb, *, limit):
+    """在当前像素上试算 RGB 总曲线，限制它给有色区域带来的色相偏移。"""
+    if not any(curve.offsets):
+        return curve
+    # 近灰像素的色相不稳定，少量彩色噪点也不应决定全图强度。
+    channels = np.sort(rgb, axis=1)
+    colors = channels[channels[:, 2] - channels[:, 0] >= .15]
+    if len(colors) < max(32, len(rgb) * .05):
+        return curve
+    colors = colors[::math.ceil(len(colors) / 8192)]
+
+    def sector(values):
+        # 单调总曲线保持通道次序，色相始终在同一 60° 扇区内。两次相减取绝对值
+        # 即可得到偏移，不需要按主色分支，也没有 0° 和 360° 的绕回问题。
+        low, mid, high = values.T
+        return 60 * (mid - low) / (high - low)
+
+    original = sector(colors)
+    while True:
+        x, y = zip(*spline_samples(curve.points, 255))
+        drift = np.percentile(np.abs(sector(np.interp(colors, x, y)) - original), 90)
+        if drift <= limit:
+            return curve
+        # 三点一起减弱，按面板实际整数值重新检查。峰值每次至少降低一档。
+        peak = max(map(abs, curve.offsets))
+        target = min(peak - 1, round(peak * limit / drift))
+        if target <= 2:
+            return ToneCurve(curve.inputs)
+        curve = ToneCurve.fit(np.asarray(curve.inputs) / 255, np.asarray(curve.offsets) * (target / peak / 255))
+
+
+def _natural_curve(rgb, luma, *, backlit):
     """Correct residual tones once, with visible master-curve control points."""
     params = adjustment_defaults("curves")
     # 排除两端各 0.5% 的极值。小图尽量排除 32 个样本，最多到 P10／P90。
     tail = min(10., max(.5, 100 * 32 / len(luma)))
     low, p10, shadow, middle, light, p90, high = np.percentile(luma, [tail, 10, 15, 50, 85, 90, 100 - tail])
     # 晚霞等场景中，单个通道可能比亮度先饱和。
+    channel_peak = np.percentile(rgb.max(axis=1), 98)
     glare = np.clip((channel_peak - .88) / .1, 0., 1.)
     if backlit:
         # 中灰不随天空压低。按暗主体自身的亮度定位提亮点，给水面反光留出层次。
@@ -228,6 +260,9 @@ def _natural_curve(luma, *, backlit, channel_peak):
         curve = ToneCurve.fit((shadow, middle, light), (.085, 0., -.025 * glare))
     else:
         curve = _contrast_curve((shadow, middle, light), low, p10, p90, high, glare)
+        # 晚霞等画面中位数偏暗，亮度层次却已充分。这类画面优先保留原色。
+        balanced = p90 - p10 >= .55 and .2 <= middle <= .8
+        curve = _protect_hues(curve, rgb, limit=1. if balanced else 3.)
     if any(curve.offsets):
         params["master"] = [dict(input=x, output=y) for x, y in curve.points]
     return params
@@ -297,7 +332,7 @@ def auto_basic_parameters(rgba, kind, *, backlit=None, allow_color_balance=True)
     if kind == "levels":
         return _natural_levels(rgb, backlit=backlit)
     if kind == "curves":
-        return _natural_curve(luma, backlit=backlit, channel_peak=np.percentile(rgb.max(axis=1), 98))
+        return _natural_curve(rgb, luma, backlit=backlit)
     if kind == "colorBalance" and allow_color_balance and not backlit:
         sliders = _neutral_color_balance(rgb)
         if sliders is not None:
