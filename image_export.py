@@ -17,12 +17,26 @@ from app_common.image_processing_types import check_cancelled
 
 
 def write_pixels(path, rgb, alpha, format, profile):
+    """无损格式可接收归一化浮点或原位深的 uint8、uint16 像素，JPEG 接收归一化浮点。"""
     if format == "jpeg" and alpha is not None and np.any(alpha < 1):
         raise ValueError("JPEG 不支持透明通道，请选择 TIFF 或 PNG")
-    if format in ("tiff","png"):
-        pixels = np.rint(np.clip(rgb,0,1)*65535).astype(np.uint16)
+    if format in ("tiff", "png", "png8"):
+        # 保留已经按目标位深量化的整数像素，避免大图再经过一次全幅浮点转换。
+        maximum, dtype = (255, np.uint8) if format == "png8" else (65535, np.uint16)
+
+        def quantize(values):
+            values = np.asarray(values)
+            if values.dtype == dtype:
+                return values
+            if values.dtype == np.uint8:
+                return values.astype(np.uint16) * 257
+            if values.dtype == np.uint16:
+                return np.rint(values / np.float32(257)).astype(np.uint8)
+            return np.rint(np.clip(values, 0, 1) * maximum).astype(dtype)
+
+        pixels = quantize(rgb)
         if alpha is not None:
-            a = np.rint(np.clip(alpha,0,1)*65535).astype(np.uint16)
+            a = quantize(alpha)
             pixels = np.concatenate((pixels,a[...,None]),axis=-1)
         if format == "tiff":
             import tifffile

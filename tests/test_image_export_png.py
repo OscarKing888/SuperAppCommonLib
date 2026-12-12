@@ -9,13 +9,29 @@ from app_common import image_export as exporter
 
 
 @pytest.mark.parametrize("channels", [3, 4])
-def test_png_roundtrip_keeps_all_16_bits(tmp_path, channels):
-    pixels = np.random.default_rng(80).integers(0, 65536, (192, 121, channels), dtype=np.uint16)
-    data = pixels.astype(np.float32) / 65535
+@pytest.mark.parametrize("fmt,dtype", [("png", np.uint16), ("png8", np.uint8)])
+@pytest.mark.parametrize("normalized", [True, False])
+def test_png_roundtrip_keeps_all_bits(tmp_path, channels, fmt, dtype, normalized):
+    maximum = np.iinfo(dtype).max
+    pixels = np.random.default_rng(80).integers(0, maximum+1, (192, 121, channels), dtype=dtype)
+    data = pixels.astype(np.float32) / maximum if normalized else pixels
     path = tmp_path / "羽毛.png"
-    exporter.write_pixels(path, data[..., :3], data[..., 3] if channels == 4 else None, "png", b"")
+    exporter.write_pixels(path, data[..., :3], data[..., 3] if channels == 4 else None, fmt, b"")
     exporter._verify_png_chunks(path)
-    np.testing.assert_array_equal(imagecodecs.png_decode(path.read_bytes()), pixels)
+    decoded = imagecodecs.png_decode(path.read_bytes())
+    assert decoded.dtype == dtype
+    np.testing.assert_array_equal(decoded, pixels)
+
+
+def test_mixed_integer_depths_scale_instead_of_clipping(tmp_path):
+    path = tmp_path / "晨光.png"
+    rgba = np.array([[[0, 128, 129, 32768], [65535, 65500, 256, 333]]], dtype=np.uint16)
+    rgba8 = np.rint(rgba / 257).astype(np.uint8)
+    exporter.write_pixels(path, rgba[..., :3], rgba8[..., 3], "png8", b"")
+    np.testing.assert_array_equal(imagecodecs.png_decode(path.read_bytes()), rgba8)
+    exporter.write_pixels(path, rgba8[..., :3], rgba[..., 3], "png", b"")
+    rgba[..., :3] = rgba8[..., :3].astype(np.uint16) * 257
+    np.testing.assert_array_equal(imagecodecs.png_decode(path.read_bytes()), rgba)
 
 
 @pytest.mark.parametrize("damage", ["IDAT", "IEND", "truncated"])
