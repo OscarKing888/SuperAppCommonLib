@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from app_common.photo_edit import local_luts
-from app_common.photo_edit.brand_luts import apply_brand_lut
+from app_common.photo_edit.brand_luts import apply_brand_lut, load_brand_lut
 
 
 # 红蓝互换，红色输入索引变化最快。
@@ -36,6 +36,10 @@ def test_library_survives_source_removal_and_distinguishes_names(library):
     assert local_luts.read_local_lut(key) == data
     pixels = np.array([[[32768, 12345, 60000]]], dtype=np.uint16)
     np.testing.assert_array_equal(apply_brand_lut(pixels, key), pixels[..., ::-1])
+    # 按本机相机配置生成的内存表也必须走相同的原生插值，不在个人库新建条目。
+    table = load_brand_lut(key)
+    np.testing.assert_array_equal(apply_brand_lut(pixels, table), pixels[..., ::-1])
+    assert list(local_luts.local_lut_labels()) == [key]
     source.write_bytes(SWAP.replace(b"0 0 1\n", b"0.5 0 1\n"))
     with ThreadPoolExecutor(max_workers=3) as pool:
         others = list(pool.map(local_luts.import_local_lut, [source] * 3))
@@ -44,6 +48,24 @@ def test_library_survives_source_removal_and_distinguishes_names(library):
     labels = local_luts.local_lut_labels()
     assert set(labels) == {key, other} and labels[key] != labels[other]
     assert all("人像" in value for value in labels.values())
+
+
+def test_personal_lut_rename_and_removal_leave_import_source_alone(library):
+    original = library / "校色表.cube"
+    original.write_bytes(SWAP)
+    key = local_luts.import_local_lut(original)
+    local_luts.update_local_lut(key, "  白腹鸫 · 低饱和  ")
+    assert local_luts.local_lut_labels()[key] == "本地 · 白腹鸫 · 低饱和"
+    assert local_luts.read_local_lut(key) == SWAP
+    for bad in ("   ", "a\nb", "鸫" * 81):
+        with pytest.raises(ValueError):
+            local_luts.update_local_lut(key, bad)
+    with pytest.raises(ValueError):
+        local_luts.update_local_lut("bird_n", None)
+    local_luts.update_local_lut(key, None)
+    assert local_luts.local_lut_labels() == {}
+    assert original.read_bytes() == SWAP
+    assert local_luts.import_local_lut(original) == key
 
 
 @pytest.mark.parametrize("name,data,error", [

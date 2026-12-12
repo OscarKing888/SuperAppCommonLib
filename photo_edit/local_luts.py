@@ -50,6 +50,23 @@ def read_local_lut(key):
     return data
 
 
+def update_local_lut(key, name):
+    """重命名只改显示文字，预设引用的 SHA-256 不变。显式传入 None 才删除。"""
+    path = library_path()
+    if not re.fullmatch(r"local-[0-9a-f]{64}", key) or not path.is_file():
+        raise ValueError("只能管理已导入的个人 LUT")
+    with closing(sqlite3.connect(path, timeout=.25)) as db, db:
+        if name is None:
+            query = db.execute("DELETE FROM luts WHERE id=?", (key,))
+        else:
+            name = unicodedata.normalize("NFC", name.strip())
+            if not name or not name.isprintable() or len(name) > 80:
+                raise ValueError("名称须为 1 到 80 个可显示字符")
+            query = db.execute("UPDATE luts SET name=? WHERE id=?", (name, key))
+        if query.rowcount != 1:
+            raise ValueError("当前个人 LUT 已不存在，请重新导入")
+
+
 def import_local_lut(filename):
     from .assets import read_lut_bytes
     from .brand_luts import validate_brand_lut

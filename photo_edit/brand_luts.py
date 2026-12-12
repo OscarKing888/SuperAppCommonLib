@@ -106,7 +106,7 @@ def validate_brand_lut(filename, data):
 
 
 def apply_brand_lut(pixels, key, *, cancelled=None):
-    """对 RGB16 母片分块使用与调色步骤相同的原生三线性插值。"""
+    """对 RGB16 母片使用原生三线性插值。支持库中的键或按当前原片生成的内存表。"""
     import numpy as np
     from app_common.image_processing_types import check_cancelled
     from .catalog import camera_defaults
@@ -116,7 +116,7 @@ def apply_brand_lut(pixels, key, *, cancelled=None):
     check_cancelled(cancelled)
     if pixels.dtype != np.uint16 or pixels.ndim != 3 or pixels.shape[2] != 3 or min(pixels.shape[:2]) == 0:
         raise ValueError("品牌风格 LUT 需要非空的 16 位 sRGB 三通道图像")
-    adjustments = _lut_adjustments(load_brand_lut(key))
+    adjustments = _lut_adjustments(key if isinstance(key, dict) else load_brand_lut(key))
     camera = canonical_json(camera_defaults())
     height, width = pixels.shape[:2]
     output = np.empty((height, width, 3), dtype=np.uint16)
