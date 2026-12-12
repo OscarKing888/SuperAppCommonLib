@@ -393,3 +393,56 @@ def test_unified_backlit_subject_is_lifted_without_darkening_it_to_match_bright_
     assert not prepare_auto_adjustment(state).changed
     RecipeStore().save(state)
     assert RecipeStore().load(source).current.recipe == result.recipe
+
+
+def test_small_subject_against_glare_lifts_shadows_and_retains_water_detail(source):
+    pytest.importorskip("app_common.photo_edit._native")
+    from app_common.photo_edit.tone_curve import ToneCurve
+    rgba = ramp(.55, .97)
+    rgba[:, :9, :3] = np.linspace(.04, .17, 9)[None, :, None]
+    rgba[..., 0] *= .96
+    Image.fromarray(np.rint(rgba[..., :3] * 255).astype(np.uint8)).save(source)
+    original = source.read_bytes()
+    state = RecipeStore().load(source)
+    result = prepare_auto_adjustment(state)
+    assert [step.kind for step in result.recipe.steps] == ["curves"]
+    master = result.recipe.steps[0].params["master"]
+    curve = ToneCurve.from_points([(p["input"], p["output"]) for p in master])
+    assert curve.offsets[0] > 0 and curve.offsets[1] == 0 and curve.offsets[2] < 0
+    assert curve.inputs != ToneCurve().inputs
+    output = render_pixels(rgba, result.recipe)
+    assert np.all(output[:, :9, :3] > rgba[:, :9, :3])
+    assert np.mean(output[:, -40:, :3]) < np.mean(rgba[:, -40:, :3])
+    assert np.all((output[..., :3] > 0) & (output[..., :3] < 1))
+    state.current.recipe = result.recipe
+    RecipeStore().save(state)
+    loaded = RecipeStore().load(source)
+    assert loaded.current.recipe == result.recipe
+    assert not prepare_auto_adjustment(loaded).changed
+    assert source.read_bytes() == original
+
+
+def test_automatic_levels_reserve_room_for_small_colored_extremes():
+    rgba = ramp(.23, .73)
+    rgba[0, 0, :3] = [.12, .16, .18]
+    rgba[0, 1, :3] = [.93, .72, .58]
+    out = render(rgba, auto_basic_parameters(rgba, "levels"))
+    assert out[..., :3].min() > .004 and out[..., :3].max() < .996
+    assert np.ptp(out[..., :3]) > np.ptp(rgba[..., :3])
+
+
+def test_midtone_contrast_ignores_sky_noise_but_reveals_low_contrast_detail():
+    rgba = ramp(.31, .69)
+    params = auto_basic_parameters(rgba, "curves")
+    assert params["master"][1]["output"] < params["master"][1]["input"]
+    assert params["master"][-2]["output"] > params["master"][-2]["input"]
+    assert auto_basic_parameters(ramp(.472, .528), "curves") == adjustment_defaults("curves")
+
+
+def test_high_contrast_recovers_both_ends_even_when_median_is_balanced():
+    rgba = ramp(0, 1)
+    rgba[..., :3] = .5 - .5 * np.cos(np.pi * rgba[..., :3])
+    master = auto_basic_parameters(rgba, "curves")["master"]
+    assert master[1]["output"] > master[1]["input"]
+    assert master[2]["output"] == master[2]["input"]
+    assert master[3]["output"] < master[3]["input"]
