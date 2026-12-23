@@ -18,6 +18,7 @@ from .model import Recipe, canonical_json
 
 EDIT_FIELD = "photo_edit_state"
 BAKED_FIELD = "photo_edit_baked"
+LOOK_FIELD = "sony_look_recipe"
 
 
 class EditConflict(RuntimeError):

@@ -241,10 +241,16 @@ def decode_embedded_jpeg(data: bytes, *, min_long_edge: int, check_size) -> Deco
         return _array_to_srgb(orient_pixels(np.asarray(image), orientation), image.info.get("icc_profile"))
 
 
-def decode_image(path: str | Path, *, cancelled=None) -> DecodedImage:
+def decode_image(path: str | Path, *, cancelled=None, raw_white_balance=None) -> DecodedImage:
     path = Path(path)
     check_cancelled(cancelled)
     suffix = path.suffix.lower()
+    if raw_white_balance is not None:
+        if suffix not in RAW_IMAGE_EXTENSIONS:
+            raise UnsupportedImage("只有 RAW 解码可以指定相机白平衡增益")
+        gains = np.asarray(raw_white_balance, dtype=float)
+        if gains.shape != (4,) or not np.all(np.isfinite(gains) & (gains > 0)):
+            raise ValueError("RAW 白平衡需要四个正数增益")
     if suffix not in SUPPORTED_IMAGE_EXTENSIONS:
         raise UnsupportedImage(f"首版不处理此格式：{suffix or '无扩展名'}")
     if suffix in PHOTOSHOP_IMAGE_EXTENSIONS:
@@ -254,7 +260,10 @@ def decode_image(path: str | Path, *, cancelled=None) -> DecodedImage:
         import rawpy
         with path.open("rb") as stream, rawpy.imread(stream) as raw:
             check_cancelled(cancelled)
-            array = raw.postprocess(use_camera_wb=True, use_auto_wb=False,
+            # 手动增益按相机通道顺序传给 LibRaw，与原照白平衡互斥，后续处理完全相同。
+            balance = {"use_camera_wb": True} if raw_white_balance is None else {
+                "use_camera_wb": False, "user_wb": gains.tolist()}
+            array = raw.postprocess(**balance, use_auto_wb=False,
                                     output_color=rawpy.ColorSpace.sRGB, output_bps=16,
                                     gamma=(1, 1), no_auto_bright=True, half_size=False)
             camera_crop = rawpy_camera_crop_box(getattr(raw, "sizes", None))

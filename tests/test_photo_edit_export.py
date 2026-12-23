@@ -105,3 +105,14 @@ def test_shared_output_modes(tmp_path,mode,relative):
     source = tmp_path/"photos"/"a.ARW"
     options = ImageOutputOptions(output_mode=mode,output_directory=str(tmp_path/"chosen"))
     assert output_directory(source,options)==tmp_path/relative
+
+
+def test_baked_export_drops_live_look_instructions(photo):
+    from app_common.photo_edit.storage import LOOK_FIELD
+
+    path, state, _ = photo
+    meta = PhotoMetaDataXMP()
+    meta.update_json_field(str(path), LOOK_FIELD, lambda _: {"name": "原片外观"})
+    output = export_recipe(state, ImageOutputOptions(format="tiff"))
+    assert meta.read_json_field(str(path), LOOK_FIELD) == {"name": "原片外观"}
+    assert meta.read_json_field(str(output), LOOK_FIELD) is None

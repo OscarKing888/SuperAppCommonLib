@@ -15,7 +15,7 @@ from app_common.image_processing_types import check_cancelled
 from .assets import copy_recipe_assets
 from .model import canonical_json
 from .pipeline import render_recipe, resolve_input_geometry
-from .storage import EDIT_FIELD, BAKED_FIELD, PhotoEditState
+from .storage import EDIT_FIELD, BAKED_FIELD, LOOK_FIELD, PhotoEditState
 
 NS = "https://superbirdtools.local/xmp/superpicky/1.0/"
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -43,7 +43,8 @@ def _prepare(state, staged, width, height, camera_crop=None, *, input_kind="", d
             if node.tag.startswith("{"+CRS+"}"):
                 description.remove(node)
         description.set("{"+RDF+"}about","")
-    for key in (f"{{{NS}}}{EDIT_FIELD}",f"{{{XMP}}}Thumbnails",f"{{{TIFF}}}BitsPerSample",f"{{{TIFF}}}Compression"):
+    for key in (f"{{{NS}}}{EDIT_FIELD}", f"{{{NS}}}{LOOK_FIELD}", f"{{{XMP}}}Thumbnails",
+                f"{{{TIFF}}}BitsPerSample", f"{{{TIFF}}}Compression"):
         metadata._remove_property(descriptions,key)
     input_record = state.current.to_dict()
     recipe = input_record.pop("recipe")
