@@ -45,6 +45,28 @@ def photo(tmp_path):
     return path,state,gradient
 
 
+def test_batch_export_reads_lut_from_recipe_owner_and_publishes_png8(photo, tmp_path):
+    from app_common.photo_edit.assets import asset_path, import_lut
+
+    source, state, pixels = photo
+    owner = tmp_path / "配方" / "参考图.tif"
+    owner.parent.mkdir()
+    owner.touch()
+    table = tmp_path / "负片.cube"
+    table.write_text("LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n")
+    ref = import_lut(owner, table)
+    state.current.recipe.steps = [AdjustmentStep("colorLookup", dict(asset=ref, builtin="", tetrahedral=True, dither=False))]
+    path = Path(export_recipe(state, ImageOutputOptions(format="png"), png_8bit=True, asset_source=owner))
+    actual = imagecodecs.png_decode(path.read_bytes())
+    assert actual.dtype == np.uint8
+    np.testing.assert_allclose(actual, (65535 - pixels) / 257, atol=1)
+    assert not asset_path(source, ref).exists()
+    assert asset_path(path, ref).read_bytes() == asset_path(owner, ref).read_bytes()
+    assert PhotoMetaDataXMP().read_json_field(str(path), BAKED_FIELD)["source"] == str(source.resolve())
+    with pytest.raises(ValueError, match="PNG"):
+        export_recipe(state, ImageOutputOptions(format="tiff"), png_8bit=True, asset_source=owner)
+
+
 @pytest.mark.parametrize("format",["tiff","jpeg","png"])
 def test_real_export_bakes_once_preserves_chinese_and_originals(photo,format):
     path,state,original = photo

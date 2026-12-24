@@ -250,8 +250,10 @@ def decode_source(state: PhotoEditState, *, proxy=False, cache=None, cancelled=N
 
 
 def render_recipe(state: PhotoEditState, *, proxy=True, before=False, cache=None, cancelled=None,
-                  developed: DevelopedInput | None = None, histogram=True, prepare_curve=None) -> RenderResult:
+                  developed: DevelopedInput | None = None, histogram=True, prepare_curve=None,
+                  asset_source=None) -> RenderResult:
     state = PhotoEditState.from_dict(state.source,state.to_dict())
+    asset_source = asset_source or state.source
     with full_resolution_slot(cancelled):
         pixels, size, path, crop, kind, source_key = _decode_source(
             state, proxy=proxy, cache=cache, cancelled=cancelled, developed=developed)
@@ -259,7 +261,7 @@ def render_recipe(state: PhotoEditState, *, proxy=True, before=False, cache=None
         recipe = state.current.recipe
         for step in recipe.steps:
             if step.enabled and step.kind == "colorLookup" and step.params.get("asset"):
-                load_asset(state.source,step.params["asset"])
+                load_asset(asset_source,step.params["asset"])
         signature = recipe.signature()
         key = ImageCache.key([ALGORITHM_VERSION, source_key, signature, before, proxy])
         # 不让一次性的全幅渲染结果挤走下次调节需要的解码底图。
@@ -274,7 +276,7 @@ def render_recipe(state: PhotoEditState, *, proxy=True, before=False, cache=None
             scale = min(pixels.shape[1]/size[0],pixels.shape[0]/size[1])
             def apply(data, part):
                 return render_pixels(data, part, pixel_scale=scale,
-                                     asset_loader=lambda ref:load_asset(state.source,ref),cancelled=cancelled)
+                                     asset_loader=lambda ref:load_asset(asset_source,ref),cancelled=cancelled)
             # 曲线首先把输入限制到 [0,1]，可以在这里分段。正式结果仍直接使用浮点输入，
             # 屏幕查表缓存不会回流到配方渲染或导出。
             if prepare_curve and not proxy:

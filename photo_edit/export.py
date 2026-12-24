@@ -63,7 +63,7 @@ def _prepare(state, staged, width, height, camera_crop=None, *, input_kind="", d
 
 
 def export_recipe(state: PhotoEditState, options: ImageOutputOptions | None = None, *, destination=None,
-                  cache=None, cancelled=None, developed=None):
+                  cache=None, cancelled=None, developed=None, asset_source=None, png_8bit=False):
     state = PhotoEditState.from_dict(state.source,state.to_dict())
     options = options or ImageOutputOptions()
     validate_output_options(options)
@@ -71,13 +71,18 @@ def export_recipe(state: PhotoEditState, options: ImageOutputOptions | None = No
     allowed = {"tiff":{ ".tif",".tiff"},"jpeg":{ ".jpg",".jpeg"},"png":{ ".png"}}
     if options.format not in allowed or path.suffix.lower() not in allowed[options.format]:
         raise ValueError("成片扩展名与所选输出格式不匹配")
-    result = render_recipe(state,proxy=False,cache=cache,cancelled=cancelled,developed=developed,histogram=False)
+    if png_8bit and options.format != "png":
+        raise ValueError("只有 PNG 支持选择 8 位输出")
+    # 跨目录批量导出时，LUT 相对于配方所在照片解析，只随成片发布。
+    asset_source = asset_source or state.source
+    result = render_recipe(state,proxy=False,cache=cache,cancelled=cancelled,developed=developed,
+                           histogram=False,asset_source=asset_source)
     check_cancelled(cancelled)
-    copy_recipe_assets(state.source,path,state.current.recipe)
+    copy_recipe_assets(asset_source,path,state.current.recipe)
     alpha = result.rgba[...,3]
     if np.all(alpha==1):
         alpha = None
-    export_pixels(state.source,path,result.rgba[...,:3],alpha,options.format,
+    export_pixels(state.source,path,result.rgba[...,:3],alpha,"png8" if png_8bit else options.format,
                   prepare_sidecar=lambda staged,w,h:_prepare(state,staged,w,h,result.camera_crop,
                                                             input_kind=result.input_kind,developed=developed),
                   cancelled=cancelled,validate_source=lambda:resolve_input_geometry(state,developed),
