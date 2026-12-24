@@ -7,12 +7,12 @@ from .tone_curve import BAND_NAMES, ToneCurve, spline_samples
 
 try:
     from PyQt6.QtCore import Qt, QPointF, QRectF, pyqtSignal, QSignalBlocker
-    from PyQt6.QtGui import QColor, QPainter, QPen, QPainterPath, QConicalGradient, QRadialGradient, QPalette
+    from PyQt6.QtGui import QColor, QPainter, QPen, QPainterPath, QConicalGradient, QRadialGradient, QPalette, QTransform
     from PyQt6.QtWidgets import (QWidget, QSlider, QDoubleSpinBox, QHBoxLayout,
                                  QFormLayout, QCheckBox, QPushButton)
 except ImportError:
     from PyQt5.QtCore import Qt, QPointF, QRectF, pyqtSignal, QSignalBlocker
-    from PyQt5.QtGui import QColor, QPainter, QPen, QPainterPath, QConicalGradient, QRadialGradient, QPalette
+    from PyQt5.QtGui import QColor, QPainter, QPen, QPainterPath, QConicalGradient, QRadialGradient, QPalette, QTransform
     from PyQt5.QtWidgets import (QWidget, QSlider, QDoubleSpinBox, QHBoxLayout,
                                  QFormLayout, QCheckBox, QPushButton)
 
@@ -23,10 +23,39 @@ _KEY = getattr(Qt,"Key",Qt)
 _ALIGN = getattr(Qt,"AlignmentFlag",Qt)
 _ROLE = getattr(QPalette,"ColorRole",QPalette)
 _HINT = getattr(QPainter,"RenderHint",QPainter)
+_RGB_COLORS = ("#e95c5c", "#49b968", "#599ae9")
 
 
 def _position(event):
     return event.position() if hasattr(event,"position") else QPointF(event.pos())
+
+
+def _histogram_paths(histogram):
+    """仅在收到新统计时生成一次归一化路径，顶部统计和所有曲线按各自图框绘制。"""
+    if not histogram or not histogram["samples"]:
+        return ()
+    channels = histogram["channels"]
+    peak = max(1, max(int(max(values)) for values in channels))
+    paths = []
+    for values in channels:
+        path = QPainterPath(QPointF(0, 1))
+        for i, value in enumerate(values):
+            path.lineTo(i / 255, 1 - float(value) / peak)
+        path.lineTo(1, 1)
+        path.closeSubpath()
+        paths.append(path)
+    return tuple(paths)
+
+
+def _draw_histogram(painter, box, paths, *, background=False):
+    transform = QTransform().translate(box.left(), box.top()).scale(box.width(), box.height())
+    for path, rgb in zip(paths, _RGB_COLORS):
+        outline = transform.map(path)
+        color = QColor(rgb)
+        color.setAlpha(70 if background else 80)
+        painter.fillPath(outline, color)
+        color.setAlpha(130 if background else 255)
+        painter.strokePath(outline, QPen(color, 1))
 
 
 class ScalarEditor(QWidget):
@@ -102,8 +131,14 @@ class CurveEditor(QWidget):
         self._camera_raw = camera_raw
         self._hovered = None
         self._range_cache = None
+        self.histogram_paths = ()
         self.tone = None
         self.set_points([])
+
+    def set_histogram_paths(self, paths):
+        """更新只读背景，保留通道、控制点选择和当前手势。"""
+        self.histogram_paths = paths
+        self.update()
 
     def set_points(self, points, *, tone=None):
         if (tone is None) != (self.tone is None):
@@ -281,6 +316,11 @@ class CurveEditor(QWidget):
         painter.setRenderHint(_HINT.Antialiasing)
         palette,box = self.palette(),self.plot_rect()
         painter.fillRect(box,palette.color(_ROLE.Base))
+        if self.histogram_paths:
+            painter.save()
+            painter.setClipRect(box)
+            _draw_histogram(painter, box, self.histogram_paths, background=True)
+            painter.restore()
         grid = palette.color(_ROLE.Mid)
         grid.setAlpha(100)
         painter.setPen(grid)
@@ -496,15 +536,20 @@ class ColorWheel(QWidget):
 
 
 class HistogramView(QWidget):
+    paths_changed = pyqtSignal(object)
+
     def __init__(self,parent=None):
         super().__init__(parent)
         self.histogram = None
+        self.histogram_paths = ()
         self.setMinimumHeight(108)
         self.setMaximumHeight(160)
         self.setAccessibleName("RGB 直方图与溢出统计")
 
     def set_histogram(self, histogram):
         self.histogram = histogram
+        self.histogram_paths = _histogram_paths(histogram)
+        self.paths_changed.emit(self.histogram_paths)
         self.update()
 
     def paintEvent(self,event):
@@ -517,18 +562,7 @@ class HistogramView(QWidget):
         if not self.histogram:
             painter.drawText(box,_ALIGN.AlignCenter,"等待编辑预览…")
             return
-        peak = max(1,max(int(max(values)) for values in self.histogram["channels"]))
-        for values,color in zip(self.histogram["channels"],("#e95c5c","#49b968","#599ae9")):
-            path = QPainterPath(box.bottomLeft())
-            for i,value in enumerate(values):
-                path.lineTo(box.left()+i/255*box.width(),box.bottom()-float(value)/peak*box.height())
-            path.lineTo(box.bottomRight())
-            path.closeSubpath()
-            fill = QColor(color)
-            fill.setAlpha(80)
-            painter.fillPath(path,fill)
-            painter.setPen(QColor(color))
-            painter.drawPath(path)
+        _draw_histogram(painter, box, self.histogram_paths)
         count = max(1,self.histogram["samples"])
         text = f"阴影溢出 {self.histogram['shadows']/count:.1%}   高光溢出 {self.histogram['highlights']/count:.1%}"
         painter.setPen(palette.color(_ROLE.Text))

@@ -6,10 +6,53 @@ from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication
 
-from app_common.photo_edit.qt_controls import ToneCurveEditor
+from app_common.photo_edit.qt_controls import HistogramView, ToneCurveEditor
 from app_common.photo_edit.tone_curve import ToneCurve
 
 _APP = QApplication.instance() or QApplication([])
+
+
+@pytest.mark.parametrize("camera_raw", [False, True])
+def test_rgb_background_shares_peak_aligns_with_input_and_clears(camera_raw):
+    editor = ToneCurveEditor(camera_raw=camera_raw)
+    graph = editor.graph
+    graph.resize(340, 210)
+    stats = HistogramView()
+    stats.paths_changed.connect(graph.set_histogram_paths)
+    changes = QSignalSpy(editor.changed)
+    original = graph.grab().toImage()
+    channels = [[0] * 256 for _ in range(3)]
+    # 绿通道是另外两通道一半高、两倍宽，三个通道的样本数相同。
+    for channel, center, width in zip(channels, (46, 147, 222), (8, 16, 8)):
+        channel[center-width: center+width] = [16 // width] * (2 * width)
+    histogram = dict(channels=channels, samples=32, shadows=0, highlights=0)
+    stats.set_histogram(histogram)
+    assert graph.histogram_paths is stats.histogram_paths
+    painted = graph.grab().toImage()
+
+    def pixel(image, x, y):
+        pos = graph._point((x / 255, y)) * image.devicePixelRatio()
+        return image.pixelColor(pos.toPoint()).getRgb()[:3]
+
+    for channel, x in enumerate((46, 147, 222)):
+        rgb = pixel(painted, x, .35)
+        assert rgb[channel] > max(rgb[:channel] + rgb[channel+1:])
+        assert rgb != pixel(original, x, .35)
+    assert pixel(painted, 147, .68) == pixel(original, 147, .68)
+    assert pixel(painted, 46, .68) != pixel(original, 46, .68)
+    assert pixel(painted, 222, .68) != pixel(original, 222, .68)
+    # 更新背景不影响实线、当前分区控制点及控件事件。
+    assert pixel(painted, 128, 128 / 255) == pixel(original, 128, 128 / 255)
+    stats.set_histogram(None)
+    assert not graph.histogram_paths and graph.grab().toImage() == original
+    stats.set_histogram(histogram)
+    editor.set_points([], master=False)
+    assert graph.histogram_paths is stats.histogram_paths
+    assert pixel(graph.grab().toImage(), 46, .35) == pixel(painted, 46, .35)
+    stats.set_histogram(dict(channels=[[0]*256]*3, samples=0, shadows=0, highlights=0))
+    assert not graph.histogram_paths and not changes
+    editor.deleteLater()
+    stats.deleteLater()
 
 
 @pytest.mark.parametrize("camera_raw", [False, True])
