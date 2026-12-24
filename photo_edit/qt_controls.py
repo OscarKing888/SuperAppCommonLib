@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import math
 
-from .tone_curve import BAND_NAMES, spline_samples
+from .tone_curve import BAND_NAMES, ToneCurve, spline_samples
 
 try:
     from PyQt6.QtCore import Qt, QPointF, QRectF, pyqtSignal, QSignalBlocker
     from PyQt6.QtGui import QColor, QPainter, QPen, QPainterPath, QConicalGradient, QRadialGradient, QPalette
-    from PyQt6.QtWidgets import QWidget, QSlider, QDoubleSpinBox, QHBoxLayout, QSizePolicy
+    from PyQt6.QtWidgets import (QWidget, QSlider, QDoubleSpinBox, QHBoxLayout,
+                                 QFormLayout, QCheckBox, QPushButton)
 except ImportError:
     from PyQt5.QtCore import Qt, QPointF, QRectF, pyqtSignal, QSignalBlocker
     from PyQt5.QtGui import QColor, QPainter, QPen, QPainterPath, QConicalGradient, QRadialGradient, QPalette
-    from PyQt5.QtWidgets import QWidget, QSlider, QDoubleSpinBox, QHBoxLayout, QSizePolicy
+    from PyQt5.QtWidgets import (QWidget, QSlider, QDoubleSpinBox, QHBoxLayout,
+                                 QFormLayout, QCheckBox, QPushButton)
 
 _ORIENT = getattr(Qt,"Orientation",Qt)
 _FOCUS = getattr(Qt,"FocusPolicy",Qt)
@@ -87,7 +89,7 @@ class ScalarEditor(QWidget):
 class CurveEditor(QWidget):
     changed = pyqtSignal(object,bool)
 
-    def __init__(self, parent=None, *, smooth=False):
+    def __init__(self, parent=None, *, smooth=False, camera_raw=False):
         super().__init__(parent)
         self.setMinimumSize(150, 176 if smooth else 150)
         self.setFocusPolicy(_FOCUS.StrongFocus)
@@ -97,15 +99,21 @@ class CurveEditor(QWidget):
         self._grab_y = 0.
         self._moved = False
         self._smooth = smooth
+        self._camera_raw = camera_raw
+        self._hovered = None
+        self._range_cache = None
         self.tone = None
         self.set_points([])
 
     def set_points(self, points, *, tone=None):
+        if (tone is None) != (self.tone is None):
+            self._hovered = None
+            self.setMouseTracking(tone is not None)
         self.tone = tone
         if tone is not None:
             points = tone.points
             self.selected = self.selected if self.selected in (1, 2, 3) else 2
-            self.setToolTip("在分区内上下拖动。左右键选择分区，上下键微调。黑白端点固定，自动限制调整范围。")
+            self.setToolTip("色带显示可调范围。在分区内上下拖动，黑白端点固定。左右键选择分区，上下键微调。")
         else:
             self.setToolTip("点击添加控制点，拖动调整。方向键微调；Delete 删除内部点。最多 16 个点。")
         self.points = [list(p) for p in points] if points else [[0.,0.],[1.,1.]]
@@ -123,6 +131,22 @@ class CurveEditor(QWidget):
         box = self.plot_rect()
         return [max(0.,min(1.,(point.x()-box.left())/box.width())),
                 max(0.,min(1.,(box.bottom()-point.y())/box.height()))]
+
+    def _band_at(self, point):
+        x, _ = self._value(point)
+        return min(range(3), key=lambda i: abs(self.points[i+1][0] - x))
+
+    def select_band(self, band):
+        self._hovered = None
+        self.selected = band + 1
+        self.update()
+
+    @property
+    def preview_band(self):
+        """悬停仅预览。拖动时始终按落下的分区限幅，横向跨区也不切换。"""
+        if self.tone is None:
+            return None
+        return self.selected - 1 if self._hovered is None else self._hovered
 
     def _move(self, x, y, commit):
         if self.selected<0:
@@ -149,12 +173,10 @@ class CurveEditor(QWidget):
         point = _position(event)
         if self.tone is not None:
             # 分区内任意位置都能拖动。保留按下时的偏移，单击选区不会改变配方。
-            x, _ = self._value(point)
-            self.selected = min((1, 2, 3), key=lambda i: abs(self.points[i][0] - x))
+            self.select_band(self._band_at(point))
             self._grab_y = self._point(self.points[self.selected]).y() - point.y()
             self._dragging = True
             self._moved = False
-            self.update()
             return
         distances = [(self._point(p)-point).manhattanLength() for p in self.points]
         index = min(range(len(distances)),key=distances.__getitem__)
@@ -179,6 +201,23 @@ class CurveEditor(QWidget):
             if self.tone is not None:
                 position.setY(position.y() + self._grab_y)
             self._move(*self._value(position), False)
+        elif self.tone is not None:
+            point = _position(event)
+            hovered = self._band_at(point) if self.plot_rect().contains(point) else None
+            if hovered != self._hovered:
+                self._hovered = hovered
+                self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = None
+        self.update()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        # 拖动中切页会丢失释放事件，重新显示后悬停不得继续编辑。
+        self._dragging = False
+        self._hovered = None
+        super().hideEvent(event)
 
     def mouseReleaseEvent(self,event):
         if self._dragging and event.button()==_BUTTON.LeftButton:
@@ -191,6 +230,7 @@ class CurveEditor(QWidget):
             self.selected = 0
         key = event.key()
         if self.tone is not None:
+            self._hovered = None
             if key in (_KEY.Key_Delete, _KEY.Key_Backspace):
                 return  # 分区点不可删除，按键也不应传给照片列表。
             if key in (_KEY.Key_Left, _KEY.Key_Right):
@@ -212,6 +252,30 @@ class CurveEditor(QWidget):
             return
         super().keyPressEvent(event)
 
+    def _curve_path(self, points, box):
+        samples = (spline_samples(points, max(1, int(box.width())), camera_raw=self._camera_raw)
+                   if self._smooth else iter(points))
+        left, bottom, width, height = box.left(), box.bottom(), box.width(), box.height()
+        path = QPainterPath(self._point(next(samples)))
+        for x, y in samples:
+            path.lineTo(left + x * width, bottom - y * height)
+        return path
+
+    def _draw_range(self, painter, box, band):
+        low, high = self.tone.bounds(band)
+        # 同一区内拖动时，另两点固定，两条极限曲线也固定。每张图只保留最近一条色带。
+        key = (box, self.tone.adjust(band, low), self.tone.adjust(band, high))
+        if self._range_cache is None or self._range_cache[0] != key:
+            area = self._curve_path(key[1].points, box)
+            area.connectPath(self._curve_path(key[2].points, box).toReversed())
+            area.closeSubpath()
+            self._range_cache = key, area
+        shade = self.palette().color(_ROLE.Highlight)
+        shade.setAlpha(46)
+        painter.fillPath(self._range_cache[1], shade)
+        shade.setAlpha(135)
+        painter.strokePath(self._range_cache[1], QPen(shade, 1))
+
     def paintEvent(self,event):
         painter = QPainter(self)
         painter.setRenderHint(_HINT.Antialiasing)
@@ -220,12 +284,14 @@ class CurveEditor(QWidget):
         grid = palette.color(_ROLE.Mid)
         grid.setAlpha(100)
         painter.setPen(grid)
-        if self.tone is not None:
+        band = self.preview_band
+        active = band + 1 if band is not None else self.selected
+        if band is not None:
             centers = [self._point(p).x() for p in self.points[1:-1]]
             edges = [box.left(), (centers[0]+centers[1])/2, (centers[1]+centers[2])/2, box.right()]
-            left, right = edges[self.selected-1:self.selected+1]
+            left, right = edges[band:band+2]
             shade = palette.color(_ROLE.Highlight)
-            shade.setAlpha(30)
+            shade.setAlpha(16)
             painter.fillRect(QRectF(left, box.top(), right-left, box.height()), shade)
             for x in edges:
                 painter.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
@@ -235,28 +301,119 @@ class CurveEditor(QWidget):
                 painter.drawLine(QPointF(x,box.top()),QPointF(x,box.bottom()))
             painter.drawLine(QPointF(box.left(),y),QPointF(box.right(),y))
         painter.drawLine(box.bottomLeft(),box.topRight())
+        if band is not None and self.isEnabled():
+            self._draw_range(painter, box, band)
         painter.setPen(QPen(palette.color(_ROLE.Highlight),2))
-        samples = spline_samples(self.points, int(box.width())) if self._smooth else iter(self.points)
-        path = QPainterPath(self._point(next(samples)))
-        for point in samples:
-            path.lineTo(self._point(point))
-        painter.drawPath(path)
+        painter.drawPath(self._curve_path(self.points, box))
         for index,point in enumerate(self.points):
-            painter.setBrush(palette.color(_ROLE.Highlight if index==self.selected else _ROLE.Base))
+            painter.setBrush(palette.color(_ROLE.Highlight if index==active else _ROLE.Base))
             painter.drawEllipse(self._point(point),4,4)
         painter.setPen(palette.color(_ROLE.Text))
         text = "输入 → 输出"
-        if self.selected>=0:
-            x,y = self.points[self.selected]
+        if active>=0:
+            x,y = self.points[active]
             text = f"{round(x*255)} → {round(y*255)}"
-            if self.tone is not None:
-                text = f"{BAND_NAMES[self.selected-1]}   {text}"
-                low, high = self.tone.bounds(self.selected - 1)
+            if band is not None:
+                text = f"{BAND_NAMES[band]}   {text}"
+                low, high = self.tone.bounds(band)
                 detail = f"{text}     偏移 {low:+d} 至 {high:+d}"
                 if self.fontMetrics().horizontalAdvance(detail) <= self.width() - 8:
                     text = detail
         height = self.fontMetrics().height()+2
         painter.drawText(QRectF(0,self.height()-height,self.width(),height),_ALIGN.AlignCenter,text)
+
+
+class ToneCurveEditor(QWidget):
+    """总曲线分区与自由点编辑。输入输出均为 0–1 点对，空列表代表重置为直线。"""
+
+    changed = pyqtSignal(object, bool)
+
+    def __init__(self, parent=None, *, camera_raw=False):
+        super().__init__(parent)
+        body = QFormLayout(self)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setRowWrapPolicy(getattr(QFormLayout, "RowWrapPolicy", QFormLayout).WrapLongRows)
+        body.setFieldGrowthPolicy(getattr(QFormLayout, "FieldGrowthPolicy", QFormLayout).AllNonFixedFieldsGrow)
+        self.protection = QCheckBox("分区调节（保护黑白点）", self)
+        self.protection.setToolTip("按暗部、中灰和高光调节，自动限制范围。取消勾选可自由增删曲线点。")
+        self.protection.setChecked(True)
+        self.protection.toggled.connect(self._refresh)
+        body.addRow(self.protection)
+        self.graph = CurveEditor(self, smooth=True, camera_raw=camera_raw)
+        self.graph.changed.connect(self._change)
+        body.addRow(self.graph)
+        self.band_editors = []
+        for index, name in enumerate(BAND_NAMES):
+            control = ScalarEditor(parent=self)
+            control.setAccessibleName(name)
+            control.slider.setAccessibleName(name + "滑块")
+            control.spin.setAccessibleName(name + "数值")
+            control.slider.sliderPressed.connect(lambda i=index: self.graph.select_band(i))
+            control.changed.connect(lambda value, commit, i=index: self._adjust(i, value, commit))
+            self.band_editors.append(control)
+            body.addRow(name, control)
+        self.reset_button = QPushButton(self)
+        self.reset_button.clicked.connect(self._reset)
+        body.addRow(self.reset_button)
+        self._master = True
+        self._points = []
+        self._drag_start = None
+        self._refresh()
+
+    def set_points(self, points, *, master=True):
+        """静默恢复原始点。开关只切换编辑方式，切换通道时不改写配方。"""
+        points = list(map(tuple, points))
+        if self._points == points and self._master == master:
+            return
+        self._master = master
+        self._points = points
+        self._refresh()
+
+    def _refresh(self):
+        # 只有能无损表示的总曲线允许分区。自定义点和单色通道继续自由编辑。
+        curve = ToneCurve.from_points(self._points) if self._master else None
+        self.protection.setVisible(curve is not None)
+        self.reset_button.setText("重置为分区曲线" if self._master and curve is None else "重置当前曲线")
+        tone = curve if self.protection.isChecked() else None
+        self.graph.set_points(self._points, tone=tone)
+        for index, control in enumerate(self.band_editors):
+            self.layout().labelForField(control).setVisible(tone is not None)
+            control.setVisible(tone is not None)
+            if tone is not None:
+                low, high = tone.bounds(index)
+                control.set_range(low, high)
+                control.set_value(tone.offsets[index])
+                control.setToolTip(f"输入灰阶 {tone.inputs[index]}，可调偏移 {low:+d} 至 {high:+d}。")
+
+    def _change(self, points, commit):
+        if not commit and self._drag_start is None:
+            self._drag_start = self._points
+        if commit:
+            # 从直线拖出又拖回时，保留旧配方原有的空列表、两点或五点表示。
+            if self.graph.tone is not None and list(map(tuple, points)) == ToneCurve().points:
+                initial = self._drag_start or []
+                points = initial if ToneCurve.from_points(initial) == ToneCurve() else []
+            self._drag_start = None
+        self.set_points(points, master=self._master)
+        self.changed.emit(points, commit)
+
+    def _adjust(self, index, value, commit):
+        tone = self.graph.tone
+        if tone is not None:
+            self.graph.select_band(index)
+            curve = tone.adjust(index, value)
+            # 仅点击滑块手柄也有释放信号，不能因此把未编辑的直线改写为五点。
+            if curve != tone or (commit and self._drag_start is not None):
+                self._change(curve.points, commit)
+
+    def hideEvent(self, event):
+        self._drag_start = None
+        super().hideEvent(event)
+
+    def _reset(self):
+        if self._master:
+            self.protection.setChecked(True)
+        self._change([], True)
 
 
 class ColorWheel(QWidget):

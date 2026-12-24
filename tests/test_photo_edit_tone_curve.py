@@ -49,6 +49,24 @@ def test_regular_and_overshooting_free_curves_match_the_native_graph():
         np.testing.assert_allclose(samples, render(points), atol=1e-6)
 
 
+def test_camera_graph_and_range_boundaries_match_native_point_curve():
+    pytest.importorskip("app_common.photo_edit._native")
+    # Camera RAW 使用 1024 项单调三次查找表，和调色的自然样条不同。
+    ramp = np.linspace(0, 1, 1024, dtype=np.float32)
+    data = np.ones((1, len(ramp), 4), dtype=np.float32)
+    data[..., :3] = ramp[:, None]
+    tone = ToneCurve().adjust(0, 12).adjust(2, -15)
+    curves = [tone.adjust(band, limit).points for band in range(3) for limit in tone.bounds(band)]
+    curves += [[(.1, .2), (.3, .7), (.6, .7), (.82, .68), (.95, .9)],
+               [(.1, .1), (.85, .85)]]
+    for points in curves:
+        recipe = Recipe()
+        recipe.camera["pointCurve"] = [[x * 255, y * 255] for x, y in points]
+        actual = render_pixels(data, recipe)
+        samples = [y for _, y in spline_samples(points, len(ramp) - 1, camera_raw=True)]
+        np.testing.assert_allclose(samples, actual[0, :, 0], atol=1e-6)
+
+
 def test_only_losslessly_representable_points_switch_to_protected_controls():
     assert ToneCurve.from_points([]) == ToneCurve.from_points([[0., 0.], [1., 1.]]) == ToneCurve()
     assert ToneCurve.from_points([[0., 0.], [.5, .68], [1., 1.]]) is None

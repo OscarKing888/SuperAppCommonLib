@@ -1,4 +1,4 @@
-"""调色页的分区曲线。配方仍只存 RGB 点，预览与导出继续使用原生曲线。"""
+"""Camera RAW 与调色共用分区控制点及限幅，绘图分别匹配各自的原生曲线。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -10,17 +10,41 @@ BAND_LIMITS = ((18, 70), (96, 159), (185, 237))
 _MAX_OFFSET = 64
 
 
-def _segments(points):
-    """与 compose/src/adjust.rs 的 curve_lut 一致，求自然三次样条各段系数。"""
+def _camera_segments(knots, widths, slopes):
+    """按 algo/src/camera_raw.rs 的 Fritsch–Carlson 算法计算点曲线，供面板绘图。"""
+    tangents = [slopes[0]]
+    for left, right in zip(slopes, slopes[1:]):
+        tangents.append((left + right) / 2 if left * right > 0 else 0.)
+    tangents.append(slopes[-1])
+    for i, slope in enumerate(slopes):
+        if slope == 0:
+            tangents[i] = tangents[i+1] = 0.
+            continue
+        length = (tangents[i] / slope) ** 2 + (tangents[i+1] / slope) ** 2
+        if length > 9:
+            scale = 3 / length ** .5
+            tangents[i] *= scale
+            tangents[i+1] *= scale
+    for i, (width, slope) in enumerate(zip(widths, slopes)):
+        left, right = tangents[i], tangents[i+1]
+        yield (*knots[i], width, left, (3*slope - 2*left - right) / width,
+               (left + right - 2*slope) / width**2)
+
+
+def _segments(points, *, camera_raw=False):
+    """分段三次多项式。调色及两个面板的安全范围沿用 compose/src/adjust.rs 的自然样条。"""
     # 原生渲染会合并重合点。旧自由曲线可能含有非常靠近的两个点。
     knots = []
     for x, y in points:
         if not knots or x - knots[-1][0] >= 1e-6:
             knots.append((x, y))
-    if len(knots) < 2:
+    if len(knots) < 2 or (camera_raw and all(abs(x - y) * 255 < .001 for x, y in knots)):
         knots = [(0., 0.), (1., 1.)]
     widths = [b[0] - a[0] for a, b in zip(knots, knots[1:])]
     slopes = [(b[1] - a[1]) / w for a, b, w in zip(knots, knots[1:], widths)]
+    if camera_raw:
+        yield from _camera_segments(knots, widths, slopes)
+        return
     # 两端二阶导数为零，消元求解内部节点的二阶导数。
     upper = [0.] * len(knots)
     second = [0.] * len(knots)
@@ -38,9 +62,9 @@ def _segments(points):
         yield x, y, width, b, second[i] / 2, (second[i + 1] - second[i]) / (6 * width)
 
 
-def spline_samples(points, count):
+def spline_samples(points, count, *, camera_raw=False):
     """按图的逻辑像素宽度采样，首尾点外为常数，和原生曲线一样限制输出。"""
-    segments = list(_segments(points))
+    segments = list(_segments(points, camera_raw=camera_raw))
     index = 0
     for i in range(count + 1):
         value = i / count
