@@ -120,9 +120,13 @@ def test_damaged_copy_is_detected_and_reimport_repairs_it(library):
     source = library / "曲线.cube"
     source.write_bytes(SWAP)
     key = local_luts.import_local_lut(source)
+    pixels = np.array([[[60000, 10000, 30000]]], dtype=np.uint16)
+    np.testing.assert_array_equal(apply_brand_lut(pixels, key), pixels[..., ::-1])
     with closing(sqlite3.connect(local_luts.library_path())) as db, db:
         db.execute("UPDATE luts SET data = ? WHERE id = ?", (b"damaged", key))
     with pytest.raises(ValueError, match="校验"):
         local_luts.read_local_lut(key)
+    with pytest.raises(ValueError, match="校验"):
+        apply_brand_lut(pixels, key)
     assert local_luts.import_local_lut(source) == key
     assert local_luts.read_local_lut(key) == SWAP

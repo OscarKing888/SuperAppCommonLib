@@ -83,6 +83,29 @@ def test_bundled_tables_and_interpolation_against_file(key, digest):
     np.testing.assert_array_equal(result[..., 3], rgba[..., 3])
 
 
+def test_immutable_adjustment_cache_keeps_separate_builtin_keys_and_skips_dynamic_tables():
+    pytest.importorskip("app_common.photo_edit._native")
+    pixels = np.array([[[45200, 29000, 7000]]], dtype=np.uint16)
+    keys = ("x100vi-reala-ace", "x100vi-acros", "bird_n")
+    cache = brand_luts._builtin_adjustments
+    cache.cache_clear()
+    try:
+        samples = [brand_luts.apply_brand_lut(pixels, key) for key in keys]
+        assert len({sample.tobytes() for sample in samples}) == len(keys)
+        # 三个键已超出浮点列表缓存的容量，重复渲染仍复用完全相同的调整参数。
+        for key, sample in zip(keys, samples):
+            np.testing.assert_array_equal(brand_luts.apply_brand_lut(pixels, key), sample)
+            table = brand_luts.load_brand_lut(key)
+            assert cache(key) == brand_luts._lut_adjustments(table)
+            np.testing.assert_array_equal(brand_luts.apply_brand_lut(pixels, table), sample)
+        info = cache.cache_info()
+        assert info.maxsize == len(brand_luts.BRAND_LUTS)
+        assert info.misses == info.currsize == len(keys)
+        assert info.hits == 2 * len(keys)
+    finally:
+        cache.cache_clear()
+
+
 def test_banded_render_can_cancel_before_publishing():
     pytest.importorskip("app_common.photo_edit._native")
     source = np.full((513, 2048, 3), 24000, np.uint16)

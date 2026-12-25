@@ -126,6 +126,12 @@ def _lut_adjustments(lut):
     return canonical_json([{"ColorLookup": lookup}])
 
 
+@lru_cache(maxsize=len(BRAND_LUTS))
+def _builtin_adjustments(key):
+    # 风格条按顺序遍历所有内置项。只保留最终 JSON，避免反复解析文件和编码浮点列表。
+    return _lut_adjustments(_load_builtin(key))
+
+
 def validate_brand_lut(filename, data):
     from .catalog import camera_defaults
     from .model import canonical_json
@@ -146,7 +152,13 @@ def apply_brand_lut(pixels, key, *, cancelled=None):
     check_cancelled(cancelled)
     if pixels.dtype != np.uint16 or pixels.ndim != 3 or pixels.shape[2] != 3 or min(pixels.shape[:2]) == 0:
         raise ValueError("品牌风格 LUT 需要非空的 16 位 sRGB 三通道图像")
-    adjustments = _lut_adjustments(key if isinstance(key, dict) else load_brand_lut(key))
+    if isinstance(key, dict):
+        adjustments = _lut_adjustments(key)
+    elif key in BRAND_LUTS:
+        adjustments = _builtin_adjustments(key)
+    else:
+        # 个人库可能被删除或损坏，每次重新读取并校验原始内容。
+        adjustments = _lut_adjustments(load_brand_lut(key))
     camera = canonical_json(camera_defaults())
     height, width = pixels.shape[:2]
     output = np.empty((height, width, 3), dtype=np.uint16)
