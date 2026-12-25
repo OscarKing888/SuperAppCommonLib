@@ -22,12 +22,44 @@ ORIGINAL_HASHES = {
     "fuji-astia-100f": "bce2a860ee5416b346d1316327917484943c4d55923abbfc83917036d98550b6",
 }
 
+X100VI_HASHES = {
+    "x100vi-reala-ace": "970e5a0c38022f96599330fe203d71ffff0c2adeb78621ce36d6bd32ddc31b1f",
+    "x100vi-provia": "f2e0212ed26b29fd169efce30d4b74dc74b9a74c5d713953d3bd232b139798a0",
+    "x100vi-classic-chrome": "60e2bb7c70279b010d4636e94449232000bed74f59460b718e9759d6930485a3",
+    "x100vi-classic-neg": "325869328f74f14152fef6963b146050fd6ba90399ac370bdc3d122ffa0ce25b",
+    "x100vi-astia": "7f4e9dadab69a665ad432cf2aabb53f293bf1e138cf4ae352405bb677d4ac4a7",
+    "x100vi-velvia": "92f624d53db3e1c57fcac5e2d988aa9a15513f3688fbb5685a83e45745e73302",
+    "x100vi-pro-neg-hi": "dfee5dd5922303659da3f93a2e10ffbd4412a21c674d5b1be383f7fb0dafffa0",
+    "x100vi-pro-neg-std": "3611dfb7b00c44008d44617c054daf584e0f2202bcf584b21bf5950e96242dee",
+    "x100vi-nostalgic-neg": "7ed81169c646422f854693541881187d6a165a4913da36ea0d7073b40810ec19",
+    "x100vi-eterna": "0b9bad63128962dc4bc66136ea38903e89737b2d5ee222ffb7d029b63fcf08be",
+    "x100vi-eterna-bleach-bypass": "7dd5a4c92dd4f0e73b59f1798de1a5306c54e852f7f10f57fb5e139aa7bb118d",
+    "x100vi-acros": "6aa29e64237a5353833218961d3947c13a1b4c43450f7859a7ec651f162a5d04",
+    "x100vi-acros-ye": "b11ac159b5e1df2d3f9bee2f944e14baaafa27010c7d0106605203863a4dd620",
+    "x100vi-acros-r": "3728a055fceec9598a39a65236a0a69f6db5709c64273dc2c996d1fbde0bba12",
+    "x100vi-acros-g": "3b1c9fa6a1d3b05746edfff32aa3ea6d0eef7e27a85762fdcc310ebb161a967d",
+    "x100vi-monochrome": "f5d5708f16b1e1f9acd9b60cdfff0caaeb1174d1c14ad6be468f4c554fcdb64c",
+    "x100vi-monochrome-ye": "276667121e695e8038f0c7633ade5d7db69af020c84469658e6bb164ad2f79bb",
+    "x100vi-monochrome-r": "820c99f673bbdc8b063ce304decdd8afd644b3423da5f249a0c27cd81ac12d4f",
+    "x100vi-monochrome-g": "1f5f5cd0beb6992ee33bab0bd7a4b133bc9753af3cb59f0babd5205263babe3c",
+    "x100vi-sepia": "f075ae53c19e2f8e393a784340a21bd0ebbd1187efe3b43b22a742af41c76406",
+}
 
-@pytest.mark.parametrize("key", ORIGINAL_HASHES)
-def test_bundled_tables_and_interpolation_against_file(key):
-    assert brand_luts.BRAND_LUTS.keys() == ORIGINAL_HASHES.keys()
+
+def test_x100vi_series_preserves_existing_catalog_and_all_film_ids():
+    assert list(brand_luts.BRAND_LUTS) == [*ORIGINAL_HASHES, *X100VI_HASHES]
+    assert list(brand_luts.X100VI_LUTS) == list(X100VI_HASHES)
+    assert brand_luts.X100VI_LUTS["x100vi-reala-ace"] == "REALA ACE"
+    folder = brand_luts.brand_lut_path("x100vi-reala-ace").parent
+    assert {path.stem for path in folder.glob("*.cube")} == X100VI_HASHES.keys()
+    assert "RAWmakase contributors" in (folder / "LICENSE-RAWmakase.txt").read_text(encoding="utf-8")
+    assert len(set(brand_luts.X100VI_LUTS.values())) == 20
+
+
+@pytest.mark.parametrize(("key", "digest"), [*ORIGINAL_HASHES.items(), *X100VI_HASHES.items()])
+def test_bundled_tables_and_interpolation_against_file(key, digest):
     path = brand_luts.brand_lut_path(key)
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == ORIGINAL_HASHES[key]
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
     pytest.importorskip("app_common.photo_edit._native")
     headers = ("#", "TITLE", "LUT_3D_SIZE", "DOMAIN_MIN", "DOMAIN_MAX")
     table = np.loadtxt(path, comments=headers, encoding="utf-8").reshape(33, 33, 33, 3)

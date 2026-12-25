@@ -13,6 +13,30 @@ _LUT_ARCHIVE = {
     "fuji-astia-100f": "人像 · 富士 Astia 100F",
 }
 
+# 预设与 XMP 只保存稳定 ID。分类中用短名称，合并列表和导出诊断保留机型。
+X100VI_LUTS = {
+    "x100vi-reala-ace": "REALA ACE",
+    "x100vi-provia": "PROVIA",
+    "x100vi-classic-chrome": "Classic Chrome",
+    "x100vi-classic-neg": "Classic Neg.",
+    "x100vi-astia": "ASTIA",
+    "x100vi-velvia": "Velvia",
+    "x100vi-pro-neg-hi": "PRO Neg. Hi",
+    "x100vi-pro-neg-std": "PRO Neg. Std",
+    "x100vi-nostalgic-neg": "Nostalgic Neg.",
+    "x100vi-eterna": "ETERNA",
+    "x100vi-eterna-bleach-bypass": "ETERNA Bleach Bypass",
+    "x100vi-acros": "ACROS",
+    "x100vi-acros-ye": "ACROS + Ye",
+    "x100vi-acros-r": "ACROS + R",
+    "x100vi-acros-g": "ACROS + G",
+    "x100vi-monochrome": "Monochrome",
+    "x100vi-monochrome-ye": "Monochrome + Ye",
+    "x100vi-monochrome-r": "Monochrome + R",
+    "x100vi-monochrome-g": "Monochrome + G",
+    "x100vi-sepia": "Sepia",
+}
+
 BRAND_LUTS = {
     "bird_n": "拍鸟 · 尼康 Standard",
     "bird_c": "拍鸟 · 佳能 Standard",
@@ -21,13 +45,19 @@ BRAND_LUTS = {
     "land_c": "风景 · 佳能 Landscape",
     "land_f": "风景 · 富士 Velvia",
     **_LUT_ARCHIVE,
+    **{key: f"X100VI · {label}" for key, label in X100VI_LUTS.items()},
 }
 
 
 def brand_lut_path(key):
     if key not in BRAND_LUTS:
         raise ValueError(f"未知品牌风格 LUT：{key}")
-    collection = "lut_archive" if key in _LUT_ARCHIVE else "a1_looks"
+    if key in X100VI_LUTS:
+        collection = "fuji_x100vi"
+    elif key in _LUT_ARCHIVE:
+        collection = "lut_archive"
+    else:
+        collection = "a1_looks"
     return Path(__file__).with_name(collection) / f"{key}.cube"
 
 

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from app_common.photo_edit import local_luts
-from app_common.photo_edit.brand_luts import apply_brand_lut, load_brand_lut
+from app_common.photo_edit.brand_luts import apply_brand_lut, brand_lut_path, load_brand_lut
 
 
 # 红蓝互换，红色输入索引变化最快。
@@ -48,6 +48,20 @@ def test_library_survives_source_removal_and_distinguishes_names(library):
     labels = local_luts.local_lut_labels()
     assert set(labels) == {key, other} and labels[key] != labels[other]
     assert all("人像" in value for value in labels.values())
+
+
+def test_imported_x100vi_trial_keeps_its_local_id_and_matches_builtin(library):
+    # 旧配方按试用版内容摘要寻址，不能把个人库条目转成同名内置项。
+    builtin = "x100vi-reala-ace"
+    trial = library / "X100VI-REALA-ACE-sRGB-33.cube"
+    trial.write_bytes(brand_lut_path(builtin).read_bytes())
+    key = local_luts.import_local_lut(trial)
+    assert key == "local-" + hashlib.sha256(trial.read_bytes()).hexdigest()
+    assert local_luts.local_lut_labels() == {key: "本地 · X100VI-REALA-ACE-sRGB-33"}
+    pixels = np.array([[[33800, 8600, 32500]]], dtype=np.uint16)
+    expected = apply_brand_lut(pixels, key)
+    local_luts.update_local_lut(key, None)
+    np.testing.assert_array_equal(apply_brand_lut(pixels, builtin), expected)
 
 
 def test_personal_lut_rename_and_removal_leave_import_source_alone(library):

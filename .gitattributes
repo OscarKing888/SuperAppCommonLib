@@ -11,3 +11,6 @@ exif_io/exiftools_mac/README.upstream -text -whitespace
 # Keep downloaded LUTs identical on Windows and macOS.
 photo_edit/a1_looks/*.cube -text
 photo_edit/lut_archive/*.cube -text
+# X100VI 许可注释的空行带行尾空格，保留原始字节以兼容试用版个人库。
+photo_edit/fuji_x100vi/*.cube -text -whitespace
+photo_edit/fuji_x100vi/LICENSE-RAWmakase.txt -text
