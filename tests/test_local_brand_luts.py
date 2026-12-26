@@ -22,6 +22,18 @@ def library(tmp_path, monkeypatch):
     return tmp_path
 
 
+def test_original_titles_ignore_display_renames_and_missing_headers(library):
+    source = library / "下载.cube"
+    source.write_bytes('TITLE "原始批次"\n'.encode("utf-8") + SWAP)
+    first = local_luts.import_local_lut(source)
+    local_luts.update_local_lut(first, "改过的名字")
+    source.write_bytes(SWAP)
+    second = local_luts.import_local_lut(source)
+    assert local_luts.local_lut_titles([first, second]) == {first: "原始批次"}
+    assert local_luts.local_lut_titles([second]) == {}
+    assert local_luts.local_lut_labels()[first].endswith("改过的名字")
+
+
 def test_library_survives_source_removal_and_distinguishes_names(library):
     source = library / "人像.CUBE"
     data = b"\xef\xbb\xbf" + SWAP.replace(b"\n", b"\r\n")

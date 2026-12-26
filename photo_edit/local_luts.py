@@ -1,6 +1,7 @@
 """Camera RAW 的个人色表库。文件内容、显示名称和 ID 在同一事务中保存。"""
 from collections import Counter
 from contextlib import closing
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
@@ -34,6 +35,34 @@ def local_lut_labels():
         suffix = f" ({key[6:14]})" if counts[name.casefold()] > 1 else ""
         labels[key] = f"{LOCAL_LABEL_PREFIX}{name}{suffix}"
     return labels
+
+
+def local_lut_titles(keys):
+    """从原始 CUBE 头读取标题，显示名可改，内容 ID 和标题不随之变化。"""
+    return dict(_titles(library_path(), frozenset(keys))) if keys else {}
+
+
+@lru_cache(maxsize=4)
+def _titles(path, keys):
+    if not path.is_file():
+        return ()
+    titles = []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        for row, key in db.execute("SELECT rowid, id FROM luts"):
+            if key not in keys:
+                continue
+            # 只读取文件头。列表刷新不解码整张色表，旧版 Python 仍可使用 SQLite 的截取函数。
+            if hasattr(db, "blobopen"):
+                with db.blobopen("luts", "data", row, readonly=True) as blob:
+                    head = blob.read(512)
+            else:
+                head, = db.execute("SELECT substr(data, 1, 512) FROM luts WHERE rowid=?", (row,)).fetchone()
+            for line in head.decode("utf-8-sig", errors="replace").splitlines():
+                match = re.fullmatch(r'TITLE\s+"([^"]+)"', line.strip())
+                if match:
+                    titles.append((key, match[1]))
+                    break
+    return tuple(titles)
 
 
 def read_local_lut(key):
