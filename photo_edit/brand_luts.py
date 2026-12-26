@@ -37,6 +37,10 @@ X100VI_LUTS = {
     "x100vi-sepia": "Sepia",
 }
 
+# 同一套胶片的另一独立来源。ID 包含动态范围与版本，以免后来的色卡实测覆盖旧配方。
+XT5_LUTS = {key.replace("x100vi-", "xt5-dr200-v1-"): name for key, name in X100VI_LUTS.items()}
+XT5_TAG = "DR200 拟合 · voronkovsa"
+
 BRAND_LUTS = {
     "bird_n": "拍鸟 · 尼康 Standard",
     "bird_c": "拍鸟 · 佳能 Standard",
@@ -46,6 +50,7 @@ BRAND_LUTS = {
     "land_f": "风景 · 富士 Velvia",
     **_LUT_ARCHIVE,
     **{key: f"X100VI · {label}" for key, label in X100VI_LUTS.items()},
+    **{key: f"X-T5 · {label} · {XT5_TAG}" for key, label in XT5_LUTS.items()},
 }
 
 
@@ -54,6 +59,8 @@ def brand_lut_path(key):
         raise ValueError(f"未知品牌风格 LUT：{key}")
     if key in X100VI_LUTS:
         collection = "fuji_x100vi"
+    elif key in XT5_LUTS:
+        collection = "fuji_xt5_dr200"
     elif key in _LUT_ARCHIVE:
         collection = "lut_archive"
     else:

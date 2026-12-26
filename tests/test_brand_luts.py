@@ -46,8 +46,32 @@ X100VI_HASHES = {
 }
 
 
+XT5_HASHES = {
+    "xt5-dr200-v1-reala-ace": "4d020fe14a6525aadd93d535e2e7098d0bffe5511bf2a7b811ffd6e41c1ddf1e",
+    "xt5-dr200-v1-provia": "dae755408dffe9bbf4bf0848380927235ce9a2d34a38aa63abfb6ebc44944925",
+    "xt5-dr200-v1-classic-chrome": "3feb3a314851d36445d505a0ff734e8eb12e10b7cd8af04f5445377de5edd4c1",
+    "xt5-dr200-v1-classic-neg": "e53ea74a788f1e454d0689a67351245155cd2b0b1dc464d34ce5bfda099eb53a",
+    "xt5-dr200-v1-astia": "0cbc2786dcd6186f337e7107106972f378b565cf5755e0089bf7ee920b9358a6",
+    "xt5-dr200-v1-velvia": "8a8d55c190f83910beab3cad0926de305283f2f0285ae266a658492c2c17a33f",
+    "xt5-dr200-v1-pro-neg-hi": "f483f86424f0cdb1ee589a191597d8507dbe5b6a4a4072d4325b8b3f5c730561",
+    "xt5-dr200-v1-pro-neg-std": "95539d0f59eb3020663c1e66232ed96e7820084ec348d25024a9e5c587a8f66a",
+    "xt5-dr200-v1-nostalgic-neg": "59cbfecdc50e5b2c3b64a391aba7e626b9e67d7256b5baa2692e86398bb7a2f7",
+    "xt5-dr200-v1-eterna": "0f96f6de73ecbcbfc9cd95d8ac4156ecc0a0c51fcd8a789fa23a43e312ea9725",
+    "xt5-dr200-v1-eterna-bleach-bypass": "b2c7a2c051a7609b0fad072a4ca507b48661852b85e390a53aab8090dca106cd",
+    "xt5-dr200-v1-acros": "2ca3d0bee45a4dedc078e6574a55bb6a7a08c30752b4983d67edd3464cf07894",
+    "xt5-dr200-v1-acros-ye": "fe7173594f69e1174c5cf6eef8d09b937493d3d4c6e167b1b9b00f0a5ae19a6d",
+    "xt5-dr200-v1-acros-r": "27c94ea673090eee757ce16e16592c201078a2975a92f526ffda72cab8ea7505",
+    "xt5-dr200-v1-acros-g": "ce000cbddee1206d1e95e31db918671b079f225209a92803bef45fe7d3f2eef4",
+    "xt5-dr200-v1-monochrome": "830eda4789b9e8547adf51e6ba63732ffc4d76163803ea6575fe4dcf970b59b0",
+    "xt5-dr200-v1-monochrome-ye": "d79f6072ed645d7c06faff3f0ad8e7773171877f3267b6b00d170de172ece5b4",
+    "xt5-dr200-v1-monochrome-r": "cf0b14667b0177ae823c9f5aadff8e03d3332c0cbdd661df0e1ff7d896055b24",
+    "xt5-dr200-v1-monochrome-g": "770b43ffad3ab873e46ba6e891b7c0b511c9a847744f2005bf487ab3bd9c6635",
+    "xt5-dr200-v1-sepia": "3d2007411e06aa7b10821491e54cb320a47022f5637fe287eb531ba97795e9ee",
+}
+
+
 def test_x100vi_series_preserves_existing_catalog_and_all_film_ids():
-    assert list(brand_luts.BRAND_LUTS) == [*ORIGINAL_HASHES, *X100VI_HASHES]
+    assert list(brand_luts.BRAND_LUTS) == [*ORIGINAL_HASHES, *X100VI_HASHES, *XT5_HASHES]
     assert list(brand_luts.X100VI_LUTS) == list(X100VI_HASHES)
     assert brand_luts.X100VI_LUTS["x100vi-reala-ace"] == "REALA ACE"
     folder = brand_luts.brand_lut_path("x100vi-reala-ace").parent
@@ -56,7 +80,20 @@ def test_x100vi_series_preserves_existing_catalog_and_all_film_ids():
     assert len(set(brand_luts.X100VI_LUTS.values())) == 20
 
 
-@pytest.mark.parametrize(("key", "digest"), [*ORIGINAL_HASHES.items(), *X100VI_HASHES.items()])
+def test_xt5_has_its_own_source_each_film_and_license():
+    assert list(brand_luts.XT5_LUTS) == list(XT5_HASHES)
+    assert list(brand_luts.XT5_LUTS.values()) == list(brand_luts.X100VI_LUTS.values())
+    folder = brand_luts.brand_lut_path("xt5-dr200-v1-reala-ace").parent
+    assert {path.stem for path in folder.glob("*.cube")} == XT5_HASHES.keys()
+    license_text = (folder / "LICENSE-voronkovsa.txt").read_text(encoding="utf-8")
+    for key in XT5_HASHES:
+        data = brand_luts.brand_lut_path(key).read_text(encoding="utf-8")
+        assert "DR200 fitted" in data and "LUT_3D_SIZE 33" in data
+        assert all(f"# {line}" in data for line in license_text.splitlines() if line)
+        assert "voronkovsa" in brand_luts.BRAND_LUTS[key]
+
+
+@pytest.mark.parametrize(("key", "digest"), [*ORIGINAL_HASHES.items(), *X100VI_HASHES.items(), *XT5_HASHES.items()])
 def test_bundled_tables_and_interpolation_against_file(key, digest):
     path = brand_luts.brand_lut_path(key)
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
