@@ -156,13 +156,18 @@ class BirdSharpnessDisplay:
         return (rank, sigma if sigma is not None else 99.0)
 
 
-def bird_sharpness_from_meta(meta: Mapping[str, Any] | None) -> BirdSharpnessDisplay | None:
-    """Return the stored verdict for display, or ``None`` when never analysed."""
+def bird_sharpness_verdict_from_meta(meta: Mapping[str, Any] | None) -> str | None:
+    """与缩略图共用判定字段优先级，过滤整批照片时跳过分数和模糊半径解析。"""
     verdict = _meta_value(meta, FIELD_VERDICT)
     if verdict is None:
         return None
-    verdict_text = str(verdict).strip().lower()
-    if not verdict_text:
+    return str(verdict).strip().lower() or None
+
+
+def bird_sharpness_from_meta(meta: Mapping[str, Any] | None) -> BirdSharpnessDisplay | None:
+    """Return the stored verdict for display, or ``None`` when never analysed."""
+    verdict_text = bird_sharpness_verdict_from_meta(meta)
+    if verdict_text is None:
         return None
     count = _optional_float(_meta_value(meta, FIELD_BIRD_COUNT))
     return BirdSharpnessDisplay(

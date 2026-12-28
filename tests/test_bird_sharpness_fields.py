@@ -59,6 +59,19 @@ def _superpicky_text(sidecar: Path, name: str) -> str | None:
     return None
 
 
+@pytest.mark.parametrize("meta, expected", [
+    (None, None),
+    ({bsf.FIELD_VERDICT: " ", bsf.FIELD_MEAN_SCORE: 950, "sharpness": 800}, None),
+    ({f"report.{bsf.FIELD_VERDICT}": " USABLE "}, "usable"),
+    ({bsf.FIELD_VERDICT: "soft", f"report.{bsf.FIELD_VERDICT}": "sharp"}, "soft"),
+    ({bsf.xmp_key(bsf.FIELD_VERDICT): " SHARP ", bsf.FIELD_VERDICT: "motion"}, "sharp"),
+])
+def test_filter_verdict_matches_display(meta, expected) -> None:
+    assert bsf.bird_sharpness_verdict_from_meta(meta) == expected
+    display = bsf.bird_sharpness_from_meta(meta)
+    assert (display.verdict if display else None) == expected
+
+
 def test_display_parses_raw_and_prefixed_keys() -> None:
     meta = {"XMP-superpicky:bird_sharpness_verdict": "SHARP", "bird_sharpness_head_sigma": "0.624"}
     display = bsf.bird_sharpness_from_meta(meta)
